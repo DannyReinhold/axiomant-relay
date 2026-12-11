@@ -1,0 +1,12 @@
+name: document-triage
+revision: demo-1
+knowledge:
+  intake: "Classify each document as an invoice, a support request, or other."
+steps:
+  - id: classify
+    capability: document-classification
+    owner: intake
+    model: fixture
+    prompt: "Classify the submitted document and explain which text supports the classification."
+    context: full
+    knowledgeTool: false

@@ -1,0 +1,21 @@
+name: axiomant-ticket
+revision: full-1
+knowledge:
+  catalog: "Owns catalog records and their identifiers. Lending rules live in the lending module."
+  review: "Review for scope violations, missing acceptance criteria and unclear ownership."
+steps:
+  - id: plan-catalog-change
+    capability: module-planning
+    owner: catalog
+    model: fixture
+    prompt: "Draft a small implementation plan for the catalog module. Return proposed files and acceptance checks. Escalate changes requiring another module."
+    context: full
+    knowledgeTool: true
+    maxAttempts: 2
+  - id: review-plan
+    capability: plan-review
+    owner: review
+    model: fixture
+    prompt: "Review the proposed plan against the ticket. Report concrete findings and scope violations."
+    context: full
+    knowledgeTool: false

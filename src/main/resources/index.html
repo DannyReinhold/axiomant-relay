@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Axiomant Relay</title>
+<style>
+  :root { color-scheme: light; font-family: system-ui, sans-serif; color: #172436; background: #f3f5f8; }
+  body { max-width: 1050px; margin: 3rem auto; padding: 0 1.2rem; }
+  h1 { margin-bottom: 1.5rem; }
+  h2 { font-size: 1.05rem; margin-top: 0; }
+  section { background: white; border: 1px solid #dce2ed; border-radius: .55rem; padding: 1.15rem; margin-bottom: 1rem; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 1rem; }
+  label { display: block; margin: .55rem 0; }
+  input, textarea, select, button { font: inherit; padding: .5rem; border: 1px solid #abb8ca; border-radius: .3rem; }
+  input, textarea, select { box-sizing: border-box; max-width: 100%; }
+  textarea { width: 100%; min-height: 4rem; font-family: monospace; }
+  button { color: white; background: #244e87; cursor: pointer; margin-right: .25rem; }
+  pre { background: #f3f5f8; padding: .65rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+  details { border-top: 1px solid #dce2ed; padding: .55rem 0; }
+  summary { cursor: pointer; }
+</style>
+</head>
+<body>
+<h1>Axiomant Relay</h1>
+<section>
+  <label>Control plane key <input id="key" type="password" autocomplete="off"></label>
+  <button id="refresh">Refresh runs and revisions</button>
+  <p id="status" role="status"></p>
+</section>
+<div class="grid">
+  <section>
+    <h2>Workflow revisions</h2>
+    <ul id="revisions"></ul>
+    <label>Workflow YAML <textarea id="yaml" spellcheck="false"></textarea></label>
+    <button id="publish">Register revision</button>
+  </section>
+  <section>
+    <h2>Run and experiment</h2>
+    <label>Baseline revision <input id="baseline" list="versions" placeholder="workflow/revision"></label>
+    <label>Candidate revision <input id="candidate" list="versions" placeholder="workflow/revision"></label>
+    <datalist id="versions"></datalist>
+    <label>Input JSON <textarea id="input">{}</textarea></label>
+    <button id="test">Start test</button>
+    <button id="experiment">Start comparison</button>
+  </section>
+</div>
+<section>
+  <h2>Runs</h2>
+  <ul id="runs"></ul>
+</section>
+<section>
+  <h2>Compare runs</h2>
+  <label>Baseline run ID <input id="left"></label>
+  <label>Candidate run ID <input id="right"></label>
+  <button id="compare">Compare traces</button>
+</section>
+<section>
+  <h2>Execution trace</h2>
+  <div id="trace"></div>
+</section>
+<script>
+  const byId = id => document.getElementById(id);
+  const pretty = value => JSON.stringify(value, null, 2);
+  async function request(path, data, yaml = false) {
+    const headers = {Authorization: 'Bearer ' + byId('key').value};
+    const options = {headers};
+    if (data !== undefined) {
+      options.method = 'POST';
+      headers['Content-Type'] = yaml ? 'application/yaml' : 'application/json';
+      options.body = yaml ? data : JSON.stringify(data);
+    }
+    const response = await fetch('/api/' + path, options);
+    const value = await response.json();
+    if (!response.ok) throw new Error(value.error);
+    return value;
+  }
+  function bind(id, action) {
+    byId(id).onclick = async () => {
+      byId('status').textContent = '';
+      try { await action(); } catch (error) { byId('status').textContent = error.message; }
+    };
+  }
+  function append(parent, tag, text) {
+    const element = document.createElement(tag);
+    element.textContent = text;
+    parent.append(element);
+    return element;
+  }
+  function show(run) {
+    const panel = byId('trace');
+    panel.replaceChildren();
+    renderRun(panel, run);
+  }
+  function renderRun(panel, run) {
+    append(panel, 'h3', run.revision + ' · ' + run.status);
+    append(panel, 'p', run.id);
+    for (const event of run.trace) {
+      const row = append(panel, 'details', '');
+      append(row, 'summary', '#' + event.sequence + ' · ' + new Date(event.time).toISOString()
+        + ' · ' + [event.step, event.attempt ? 'attempt ' + event.attempt : null, event.kind].filter(Boolean).join(' · '));
+      append(row, 'pre', pretty(event.details));
+    }
+  }
+  async function refresh() {
+    const [revisions, runs] = await Promise.all([request('workflows'), request('runs')]);
+    byId('runs').replaceChildren();
+    byId('revisions').replaceChildren();
+    byId('versions').replaceChildren();
+    for (const revision of revisions) {
+      append(byId('revisions'), 'li', revision);
+      append(byId('versions'), 'option', revision).value = revision;
+    }
+    for (const run of runs.slice().reverse()) {
+      const button = append(append(byId('runs'), 'li', ''), 'button', run.workflow + ' · ' + run.mode + ' · ' + run.status);
+      button.id = run.id;
+      bind(run.id, async () => show(await request('runs/' + run.id)));
+    }
+  }
+  bind('refresh', refresh);
+  bind('publish', async () => {
+    await request('workflows', byId('yaml').value, true);
+    await refresh();
+  });
+  bind('test', async () => {
+    const result = await request('runs', {workflow: byId('baseline').value, mode: 'test', input: JSON.parse(byId('input').value)});
+    await refresh();
+    show(await request('runs/' + result.id));
+  });
+  bind('experiment', async () => {
+    const runs = await request('experiments', {baseline: byId('baseline').value, candidate: byId('candidate').value,
+      input: JSON.parse(byId('input').value)});
+    byId('left').value = runs.baseline;
+    byId('right').value = runs.candidate;
+    await refresh();
+  });
+  bind('compare', async () => {
+    const result = await request('compare', {baseline: byId('left').value, candidate: byId('right').value});
+    const panel = byId('trace');
+    panel.replaceChildren();
+    append(panel, 'h3', 'First recorded difference');
+    append(panel, 'p', result.sameInput ? 'Both runs received the same input.' : 'The runs received different inputs.');
+    append(panel, 'pre', result.firstDifference ? pretty(result.firstDifference) : 'No difference in recorded comparable events.');
+    const columns = append(panel, 'div', '');
+    columns.className = 'grid';
+    renderRun(append(columns, 'div', ''), result.baseline);
+    renderRun(append(columns, 'div', ''), result.candidate);
+  });
+</script>
+</body>
+</html>

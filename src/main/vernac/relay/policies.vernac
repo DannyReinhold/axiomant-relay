@@ -1,0 +1,40 @@
+namespace relay;
+
+value StepTarget(String capability, String owner) validates {
+    require self capability != "" else MissingCapability.
+    require self owner != "" else MissingOwner.
+} behavior {
+    public boolean accepts(String offeredCapability, String offeredOwner) {
+        return self capability == offeredCapability && self owner == offeredOwner.
+    }
+};
+
+value StepLease(String token, long expiresAt) behavior {
+    public boolean expired(long now) {
+        return now >= self expiresAt.
+    }
+
+    public boolean accepts(String presentedToken, long now) {
+        return self token == presentedToken && now < self expiresAt.
+    }
+};
+
+value ContextPolicy(String mode) validates {
+    require self mode == "full" || self mode == "bare" else UnknownContextPolicy.
+} behavior {
+    public boolean includesKnowledge() {
+        return self mode == "full".
+    }
+};
+
+value KnowledgeAccess(String owner, boolean enabled) behavior {
+    public boolean permits(String toolName, String requestedOwner) {
+        return self enabled && toolName == "read_module_knowledge" && self owner == requestedOwner.
+    }
+};
+
+value StepOutcome(boolean successful, int attempt, int maxAttempts) behavior {
+    public boolean retry() {
+        return !(self successful) && self attempt < self maxAttempts.
+    }
+};
