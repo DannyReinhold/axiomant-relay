@@ -6,7 +6,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import java.nio.file.Path;
-import java.time.Clock;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+import org.springframework.context.annotation.Configuration;
+
+import javax.sql.DataSource;
 
 public final class Main {
     static final ObjectMapper JSON = JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build();
@@ -14,16 +18,41 @@ public final class Main {
             .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build());
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 1) throw new IllegalArgumentException("Expected control-plane or runner");
+        if (args.length != 1) throw new IllegalArgumentException("Expected control-plane, runner or import-state");
         switch (args[0]) {
-            case "control-plane" -> {
-                var store = new ControlPlane(Path.of(env("RELAY_STATE", "relay-data/state.json")), Clock.systemUTC());
-                new Api(store, required("RELAY_ADMIN_KEY"), JSON.readTree(required("RELAY_WORKERS"))).start();
-            }
+            case "control-plane", "import-state" -> runControlPlane(args[0]);
             case "runner" -> new Runner(required("RELAY_WORKER_KEY")).run();
-            default -> throw new IllegalArgumentException("Expected control-plane or runner");
+            default -> throw new IllegalArgumentException("Expected control-plane, runner or import-state");
         }
     }
+
+    private static void runControlPlane(String role) throws Exception {
+        boolean importing = role.equals("import-state");
+        String snapshot = importing ? required("RELAY_IMPORT_STATE") : null;
+        String adminKey = importing ? null : required("RELAY_ADMIN_KEY");
+        JsonNode workers = importing ? null : JSON.readTree(required("RELAY_WORKERS"));
+        var context = SpringApplication.run(DatabaseConfiguration.class);
+        try {
+            var controlPlane = new ControlPlane(context.getBean(DataSource.class), null);
+            if (importing) {
+                controlPlane.importSnapshot(Path.of(snapshot));
+                System.out.println("Relay snapshot imported");
+                context.close();
+            } else {
+                var server = new Api(controlPlane, adminKey, workers).start();
+                context.addApplicationListener(event -> {
+                    if (event instanceof org.springframework.context.event.ContextClosedEvent) server.stop(1);
+                });
+            }
+        } catch (Exception failure) {
+            context.close();
+            throw failure;
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableAutoConfiguration
+    static class DatabaseConfiguration {}
 
     static String env(String key, String fallback) {
         return System.getenv().getOrDefault(key, fallback);

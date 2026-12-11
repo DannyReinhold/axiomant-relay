@@ -1,5 +1,6 @@
 package relay;
 import relay.domain.StepTarget;
+import org.springframework.dao.DataAccessException;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -44,7 +45,7 @@ final class Api {
         mcp = new Mcp(this);
     }
 
-    void start() throws IOException {
+    HttpServer start() throws IOException {
         var address = new InetSocketAddress(Main.env("RELAY_BIND", "127.0.0.1"),
                 Integer.parseInt(Main.env("RELAY_PORT", "8080")));
         var server = HttpServer.create(address, 32);
@@ -52,6 +53,7 @@ final class Api {
         server.createContext("/", this::handle);
         server.start();
         System.out.println("Axiomant Relay control plane listening on " + server.getAddress());
+        return server;
     }
 
     private void handle(HttpExchange exchange) throws IOException {
@@ -65,7 +67,7 @@ final class Api {
             } catch (IllegalArgumentException | JsonProcessingException error) {
                 reply(exchange, 400, Map.of("error", error instanceof JsonProcessingException
                         ? "Invalid request document" : error.getMessage()));
-            } catch (IOException error) {
+            } catch (IOException | DataAccessException error) {
                 System.err.println("Control plane I/O failure: " + error.getClass().getSimpleName());
                 reply(exchange, 500, Map.of("error", "Control plane I/O failure"));
             }
@@ -154,7 +156,10 @@ final class Api {
     }
 
     ObjectNode inspect(String id) {
-        Run run = store.get(id);
+        return inspect(store.get(id));
+    }
+
+    private ObjectNode inspect(Run run) {
         ObjectNode result = Main.JSON.valueToTree(run);
         result.put("revision", run.workflow().key());
         result.remove(List.of("claim", "workflow"));
@@ -171,8 +176,8 @@ final class Api {
         var baseline = comparable(left);
         var candidate = comparable(right);
         var result = Main.JSON.createObjectNode();
-        result.set("baseline", inspect(left.id()));
-        result.set("candidate", inspect(right.id()));
+        result.set("baseline", inspect(left));
+        result.set("candidate", inspect(right));
         result.put("sameInput", left.input().equals(right.input()));
         for (int i = 0; i < Math.max(baseline.size(), candidate.size()); i++) {
             JsonNode a = i < baseline.size() ? baseline.get(i) : Main.JSON.nullNode();

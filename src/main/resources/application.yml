@@ -1,0 +1,8 @@
+spring:
+  application:
+    name: axiomant-relay-control-plane
+  main:
+    web-application-type: none
+  docker:
+    compose:
+      enabled: false

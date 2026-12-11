@@ -7,15 +7,18 @@ planner is the first example. Document triage uses the same protocol and DSL.
 
 The routing, lease fencing, retry, context and knowledge access rules are native
 Vernac 1.0.0. Java adapters provide HTTP, persistence, YAML/JSON, the model
-client and the browser interface. One JAR has two separately runnable roles.
+client and the browser interface. The control plane stores its state in PostgreSQL.
 
 ## Run locally
 
-Requires JDK 25 and Maven 3.9 or later.
+Requires JDK 25, Maven 3.9 or later, and Docker with the Compose plugin.
+The `local` Spring profile starts PostgreSQL 17 automatically from `compose.yml`.
+Spring Boot supplies the JDBC connection to the dynamically published loopback
+port. Flyway applies the schema migrations. The named Docker volume holds data
+across restarts.
 
 ```sh
 mvn verify
-JAR=target/axiomant-relay-0.1.0-SNAPSHOT.jar
 
 # Terminal 1
 export RELAY_ADMIN_KEY=local-admin
@@ -24,7 +27,7 @@ export RELAY_WORKERS='[
   {"name":"review-worker","key":"local-review","targets":[{"capability":"plan-review","owner":"review"}]},
   {"name":"intake-worker","key":"local-intake","targets":[{"capability":"document-classification","owner":"intake"}]}
 ]'
-java -jar "$JAR" control-plane
+mvn spring-boot:run -Dspring-boot.run.profiles=local -Dspring-boot.run.arguments=control-plane
 
 # Terminal 2
 RELAY_WORKER_KEY=local-catalog java -jar target/axiomant-relay-0.1.0-SNAPSHOT.jar runner
@@ -99,17 +102,58 @@ capability/owner pair per module and a separate review step. The initial
 example delegates planning and review. Wiring repository-aware Axiomant
 executors is a follow-up integration.
 
-## Deployment scope
+## Deployment
 
-Run one control-plane process per state file. Set `RELAY_STATE` to a mounted
-path on a filesystem with atomic rename. Restarting the process reloads
-revisions, runs and traces. Runners are separate processes configured via
-`RELAY_URL` and `RELAY_WORKER_KEY`. Each runner instance should have a unique
-identity. Bind to loopback by default or configure `RELAY_BIND` and
-`RELAY_PORT` behind a TLS endpoint for remote runners.
+Deploy the same JAR and supply the backing service and credentials through
+environment variables. The packaged control plane connects to external
+PostgreSQL and applies Flyway migrations at startup. Its database role must
+have permissions to run those migrations in the configured schema.
 
-This first slice is for trusted development environments. The local state
-contains raw prompts, inputs and tool data. The admin key grants full trace
-access and needs to be protected. Durable multi-instance storage, trace
-retention and redaction, environment promotion, branching, human approvals
-and dataset-based scoring remain future work.
+| Variable | Control plane configuration |
+| --- | --- |
+| `SPRING_DATASOURCE_URL` | JDBC URL, for example `jdbc:postgresql://db:5432/relay` |
+| `SPRING_DATASOURCE_USERNAME` | Database user |
+| `SPRING_DATASOURCE_PASSWORD` | Database password |
+| `RELAY_ADMIN_KEY` | Control plane API and MCP bearer key |
+| `RELAY_WORKERS` | JSON array of runner identities, keys and targets |
+| `RELAY_BIND`, `RELAY_PORT` | HTTP bind address and port, defaulting to `127.0.0.1:8080` |
+
+```sh
+java -jar target/axiomant-relay-0.1.0-SNAPSHOT.jar control-plane
+```
+
+Runners need `RELAY_URL` and `RELAY_WORKER_KEY` and communicate with the control
+plane over HTTP. Configure a TLS endpoint for remote runners. Each runner
+instance should have a unique identity. Startup and application logs go to the
+process streams.
+
+Control plane instances share state in PostgreSQL. Claims use row locks and
+skip rows locked by concurrent requests. Run transitions and their trace
+entries commit together. Trace writes append individual rows keyed by run and
+sequence. PostgreSQL supplies the clock for lease expiry across instances.
+
+Traces contain raw prompts, inputs and tool data. The admin key grants full
+trace access. Trace retention and redaction, environment promotion, branching,
+human approvals and dataset-based scoring remain future work.
+
+### Import a legacy JSON snapshot
+
+Stop the old control plane before importing its last snapshot, and retain the
+original file. Point the new JAR at an empty Relay database with the datasource
+variables above and run:
+
+```sh
+RELAY_IMPORT_STATE=/path/to/state.json java -jar target/axiomant-relay-0.1.0-SNAPSHOT.jar import-state
+```
+
+The command runs Flyway and imports revisions, runs, leases, outputs and trace
+events in one transaction. Run IDs and trace order are preserved. Start the new
+control plane after the import exits successfully.
+
+### PostgreSQL integration tests
+
+Run `mvn verify` with `RELAY_TEST_JDBC_URL`, `RELAY_TEST_DB_USER` and
+`RELAY_TEST_DB_PASSWORD` set to a disposable PostgreSQL database. The tests
+create separate schemas to verify concurrent claims, restart behavior,
+trace ordering and snapshot import. Without a configured test database,
+the PostgreSQL tests are skipped.
