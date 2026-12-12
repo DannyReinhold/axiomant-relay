@@ -1,0 +1,26 @@
+{
+  "brief": "Build a Vernac 1.0.0 lending desk on Java 25 and Maven. Use scenario tests for domain behavior. Catalog owns registration and lookup. Lending owns checkout and return. Desk owns UI and delegates to those modules.",
+  "bootstrapOwner": "project-bootstrap",
+  "owners": {
+    "project-bootstrap": {
+      "implementation": ["pom.xml", "README.md", ".gitignore", "src/main/vernac/bootstrap", "src/test/vernac/bootstrap"],
+      "tests": ["src/test/vernac/bootstrap"],
+      "knowledge": "Initialize the documented Vernac Maven project using the pinned plugin. Maven Central is the source of the dependencies cached in the build image."
+    },
+    "catalog": {
+      "implementation": ["src/main/vernac/catalog", "src/main/java/catalog"],
+      "tests": ["src/test/vernac/catalog", "src/test/java/catalog"],
+      "knowledge": "Define copy identity, registration and lookup. Lending state belongs to Lending."
+    },
+    "lending": {
+      "implementation": ["src/main/vernac/lending", "src/main/java/lending"],
+      "tests": ["src/test/vernac/lending", "src/test/java/lending"],
+      "knowledge": "Use catalog lookup through its application boundary. Own checkout and return."
+    },
+    "desk": {
+      "implementation": ["src/main/vernac/desk", "src/main/java/desk", "src/main/resources/templates/desk", "src/main/resources/static/desk"],
+      "tests": ["src/test/vernac/desk", "src/test/java/desk"],
+      "knowledge": "Own presentation and application delegation. Keep borrower references out of displayed data."
+    }
+  }
+}

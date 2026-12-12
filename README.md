@@ -157,3 +157,13 @@ Run `mvn verify` with `RELAY_TEST_JDBC_URL`, `RELAY_TEST_DB_USER` and
 create separate schemas to verify concurrent claims, restart behavior,
 trace ordering and snapshot import. Without a configured test database,
 the PostgreSQL tests are skipped.
+
+## Repeatable Vernac experiment
+
+The [lending desk experiment](experiments/vernac/README.md) replays a frozen
+planning scenario with a bootstrap and three dependent tickets. It supports
+fixture smoke tests and a commit handoff contract for repository-aware runners.
+
+The [local Axiomant harness](examples/axiomant-harness/README.md) adds an
+interactive planner, expert consultations, staged Git changes and review gates.
+The Vernac experiment can drive this harness with its approved ticket chain.

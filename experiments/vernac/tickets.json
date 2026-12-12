@@ -1,0 +1,69 @@
+{
+  "id": "lending-desk-v1",
+  "scenario": "A volunteer at a small library lends individual physical copies over the counter. This iteration covers the desk workflow for one copy, from registration through loan and return.",
+  "toolchain": {"java": 25, "mavenMinimum": "3.9", "vernac": "1.0.0", "artifactRepository": "Maven Central", "reference": "https://vernac.org/"},
+  "architecture": {
+    "modules": {"catalog": "Copy registration and identity", "lending": "Loan state and eligibility", "desk": "Staff-facing application and presentation"},
+    "ownership": "Catalog owns CopyId and registration. Lending owns active loans and return. Desk uses application interfaces from both and owns presentation. Keep persistence and web concerns outside domain behavior."
+  },
+  "tickets": [
+    {
+      "id": "BOOT-1",
+      "dependsOn": [],
+      "owner": "project-bootstrap",
+      "title": "Scaffold a reproducible Vernac project",
+      "kind": "bootstrap",
+      "specification": "Read the pinned Vernac reference, confirm JDK and Maven, resolve Vernac 1.0.0 via Maven Central, scaffold a project using the documented toolchain, and commit a minimal fixture that exercises the compiler.",
+      "acceptance": [
+        {"id": "BOOT-1.1", "given": "A clean checkout with JDK 25 and Maven 3.9+", "when": "mvn verify runs", "then": "The pinned Vernac plugin resolves, compiles the fixture and the build succeeds."},
+        {"id": "BOOT-1.2", "given": "The scaffold", "when": "a developer inspects the project", "then": "The README records tool versions and the exact verification command. Generated sources and local caches are excluded from Git."}
+      ],
+      "outOfScope": ["Business behavior", "Deployment", "Production database"]
+    },
+    {
+      "id": "CAT-1",
+      "dependsOn": ["BOOT-1"],
+      "owner": "catalog",
+      "title": "Register an individually lendable copy",
+      "kind": "feature",
+      "specification": "Model CopyId and expose register and lookup operations for a physical copy. A copy has an identifier and a title. Use Vernac for domain behavior and scenario tests.",
+      "acceptance": [
+        {"id": "CAT-1.1", "given": "An unused identifier and a title", "when": "staff register the copy", "then": "Lookup returns that identifier and title."},
+        {"id": "CAT-1.2", "given": "A whitespace-only identifier or title", "when": "staff register the copy", "then": "Validation fails and no copy is created."},
+        {"id": "CAT-1.3", "given": "An existing copy", "when": "staff submit the same identifier with another title", "then": "The operation reports a duplicate and retains the original title."}
+      ],
+      "outOfScope": ["Editing copies", "Loan state", "UI"]
+    },
+    {
+      "id": "LOAN-1",
+      "dependsOn": ["CAT-1"],
+      "owner": "lending",
+      "title": "Lend and return a registered copy",
+      "kind": "feature",
+      "specification": "Use catalog lookup through its application boundary. Model active loans using CopyId and an opaque borrower reference. Decide and enforce at most one active loan per copy. Implement checkout and return with Vernac domain behavior and scenarios.",
+      "acceptance": [
+        {"id": "LOAN-1.1", "given": "A registered available copy", "when": "staff check it out with a borrower reference", "then": "The copy has one active loan."},
+        {"id": "LOAN-1.2", "given": "An unknown copy", "when": "staff try to check it out", "then": "The operation reports unknown copy and creates no loan."},
+        {"id": "LOAN-1.3", "given": "A copy with an active loan", "when": "a second checkout is attempted", "then": "The original loan remains active and the second checkout fails."},
+        {"id": "LOAN-1.4", "given": "An active loan", "when": "the copy is returned", "then": "It becomes available and may be checked out again."},
+        {"id": "LOAN-1.5", "given": "No active loan", "when": "staff try to return the copy", "then": "A domain error is returned without changing state."}
+      ],
+      "outOfScope": ["Due dates", "Fines", "Borrower registry", "UI"]
+    },
+    {
+      "id": "DESK-1",
+      "dependsOn": ["LOAN-1"],
+      "owner": "desk",
+      "title": "Show availability and the next action at the desk",
+      "kind": "feature",
+      "specification": "Build a staff-facing page that looks up a copy and delegates checkout and return to existing application interfaces. Make the current state and primary action easy to scan. Design for keyboard use, visible focus, and status text independent of color.",
+      "acceptance": [
+        {"id": "DESK-1.1", "given": "A registered available copy", "when": "staff look it up", "then": "The page shows identifier, title and availability with checkout as the primary action."},
+        {"id": "DESK-1.2", "given": "An active loan", "when": "staff look up the copy", "then": "The page shows that it is on loan, offers return and omits the borrower reference from the rendered response."},
+        {"id": "DESK-1.3", "given": "A read request or an unauthorized mutation request", "when": "the page is read or an unauthorized caller attempts a mutation", "then": "Reads leave state intact and mutations require the established staff authorization and form request protections."},
+        {"id": "DESK-1.4", "given": "An unknown identifier or a stale staff form", "when": "the lookup or action fails", "then": "The page explains the failure and offers a way to retry without exposing internals or silently applying changes."}
+      ],
+      "outOfScope": ["Identity provider integration", "Public catalog", "Borrower search"]
+    }
+  ]
+}

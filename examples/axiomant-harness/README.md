@@ -1,0 +1,60 @@
+# Axiomant planning chat and implementation harness
+
+This local reference harness executes the role prompts in [workflows.json](workflows.json)
+directly. The Relay Control Plane workflow DSL currently provides ordered
+model steps, while this harness also needs conversational planning, bounded
+review loops and repository tools. Separate runner integration remains open.
+
+Use Python 3, Git, Docker and an OpenAI-compatible Chat Completions endpoint
+with tool calling. Configure `RELAY_MODEL_ENDPOINT` with its complete URL
+and `RELAY_MODEL_KEY` if needed.
+
+Use a disposable local repository and a full base commit ID. Copy
+[project.json](project.json) and configure actual module and test directories.
+Use a trusted Docker image with JDK 25, Maven 3.9+ and an offline Maven
+repository at `/opt/maven-repository` populated from Maven Central for the
+target build. The harness executes Maven offline in a disposable container,
+without network and with a read-only mount of the snapshot. The build runs on
+a writable copy inside the container. Host credentials are not supplied.
+
+```sh
+python3 examples/axiomant-harness/harness.py \
+  --repository /path/to/disposable.git --base FULL_COMMIT_ID \
+  --project examples/axiomant-harness/project.json --model MODEL_ID \
+  --image VERNAC_BUILD_IMAGE --out /tmp/axiomant-harness-01
+```
+
+Talk to the Planner. Use `/drafts` to see structured drafts and `/approve ID`
+to start implementation. The Planner delegates repository questions to a
+read-only analyst and can call UX and Security. The analyst sees the current
+snapshot and can list and read tracked files and inspect diffs. The other
+planning roles receive the project brief and conversation. Include relevant
+Vernac reference excerpts and architecture information in the project
+configuration for the prototype.
+
+Implementation proceeds through Test Engineer, Test Reviewer, Coder and
+Reviewer. Test changes and implementation changes are staged through a
+path-restricted patch tool and checked before creating Git commits. Reviewers
+get read tools and a verdict tool. Their verdicts can route back to the
+appropriate author. The bootstrap path uses its own configured owner and
+build gate. Final acceptance requires a successful independent Maven run.
+The approved commit is stored under a new local `refs/relay/harness/` ref,
+and becomes the starting point for the next approved ticket. Branches and
+the input working copy are left intact. The output contains JSONL tool/model
+traces and accepted artifacts. An already approved ticket can be supplied
+with `--ticket` to skip chat.
+
+## Automated comparison
+
+Use the [Vernac experiment](../../experiments/vernac/README.md) with
+`--local-project` and `--image`. Baseline and candidate then refer to model
+IDs on the configured endpoint. Each variant starts at the same commit.
+
+```sh
+python3 experiments/vernac/run.py \
+  --baseline BASE_MODEL_ID --candidate CANDIDATE_MODEL_ID \
+  --local-project examples/axiomant-harness/project.json \
+  --image VERNAC_BUILD_IMAGE \
+  --repository /path/to/disposable.git --base FULL_COMMIT_ID \
+  --out /tmp/axiomant-experiment-01
+```
