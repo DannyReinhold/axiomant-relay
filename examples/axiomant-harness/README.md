@@ -17,11 +17,20 @@ target build. The harness executes Maven offline in a disposable container,
 without network and with a read-only mount of the snapshot. The build runs on
 a writable copy inside the container. Host credentials are not supplied.
 
+Build the image from the repository root:
+
+```sh
+docker build -f examples/axiomant-harness/Dockerfile -t vernac-build:latest .
+```
+
+The [Dockerfile](Dockerfile) pre-populates `/opt/maven-repository` with all
+project dependencies, including the Vernac compiler plugin and runtime.
+
 ```sh
 python3 examples/axiomant-harness/harness.py \
   --repository /path/to/disposable.git --base FULL_COMMIT_ID \
   --project examples/axiomant-harness/project.json --model MODEL_ID \
-  --image VERNAC_BUILD_IMAGE --out /tmp/axiomant-harness-01
+  --image vernac-build:latest --out /tmp/axiomant-harness-01
 ```
 
 Talk to the Planner. Use `/drafts` to see structured drafts and `/approve ID`
@@ -54,7 +63,7 @@ IDs on the configured endpoint. Each variant starts at the same commit.
 python3 experiments/vernac/run.py \
   --baseline BASE_MODEL_ID --candidate CANDIDATE_MODEL_ID \
   --local-project examples/axiomant-harness/project.json \
-  --image VERNAC_BUILD_IMAGE \
+  --image vernac-build:latest \
   --repository /path/to/disposable.git --base FULL_COMMIT_ID \
   --out /tmp/axiomant-experiment-01
 ```
