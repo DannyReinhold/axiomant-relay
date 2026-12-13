@@ -72,10 +72,10 @@ same Python interpreter that runs the harness:
 python -m pip install -r examples/axiomant-harness/requirements.txt
 ```
 
-In an interactive terminal, Enter and Shift+Enter add a line. To submit, use
-F2 or press Escape and then Enter. This also covers terminals that send the
-same input for Enter and Shift+Enter. With plain line input, use `/compose`,
-then type `/send` on its own line to submit or `/cancel` to discard.
+Enter submits. Shift+Enter adds a line when the terminal reports it separately
+from Enter. Ctrl+J also adds a line in the interactive editor. For line-by-line
+composition, use `/compose`, then type `/send` on its own line to submit or
+`/cancel` to discard.
 
 Use `/tickets` for the ticket list with draft, blocked and implemented statuses,
 `/show ID` for one complete ticket, and `/status` for the session settings.

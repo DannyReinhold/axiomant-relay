@@ -529,7 +529,7 @@ def main():
         def execute(ticket):
             nonlocal base
             if project is None:
-                raise ValueError("Restart with --project and the same --out to approve drafts")
+                raise ValueError("Planning-only session. Restart with the same --out, a project file declaring this ticket owner, and --image to execute")
             if not args.image:
                 raise ValueError("Configure a trusted verification image with --image")
             if ticket.get("owner") not in project["owners"]:
@@ -556,7 +556,7 @@ def main():
         else:
             print(f"Project: {args.project}. Allowed owners: {', '.join(project['owners'])}")
         chat = ChatInput()
-        mode = "Enter adds a line; Esc then Enter or F2 sends." if chat.editor else "Enter sends; /compose opens multiline input."
+        mode = "Enter sends. Shift+Enter (if supported) or Ctrl+J adds a line." if chat.editor else "Enter sends; /compose opens multiline input."
         print(f"{mode} /help lists local commands.", flush=True)
         print("Session state is saved to state.json. Restart with the same --out to resume.")
         while True:

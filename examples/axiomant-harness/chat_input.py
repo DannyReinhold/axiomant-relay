@@ -12,13 +12,18 @@ except ImportError:
 
 
 def prompt_bindings():
-    ANSI_SEQUENCES.setdefault("\x1b[13;2u", Keys.ControlM)
+    # CSI-u and modifyOtherKeys encode Shift+Enter separately from plain Enter.
+    ANSI_SEQUENCES["\x1b[13;2u"] = Keys.ControlJ
+    ANSI_SEQUENCES["\x1b[27;2;13~"] = Keys.ControlJ
     bindings = KeyBindings()
 
-    @bindings.add("escape", "enter")
-    @bindings.add("f2")
+    @bindings.add("enter")
     def submit(event):
         event.current_buffer.validate_and_handle()
+
+    @bindings.add("c-j")
+    def newline(event):
+        event.current_buffer.insert_text("\n")
 
     return bindings
 
@@ -32,8 +37,9 @@ class ChatInput:
 
     def read(self):
         if self.editor is not None:
-            return self.editor.prompt("You> ", bottom_toolbar="Enter: newline  |  Esc, then Enter or F2: send").strip()
-        line = input("You> ").strip()
+            line = self.editor.prompt("You> ", bottom_toolbar="Enter: send  |  Shift+Enter or Ctrl+J: newline").strip()
+        else:
+            line = input("You> ").strip()
         if line != "/compose":
             return line
         print("Enter adds lines. Type /send to submit or /cancel to discard.")

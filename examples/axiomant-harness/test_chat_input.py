@@ -12,14 +12,13 @@ class ChatInputTest(unittest.TestCase):
             self.assertEqual(ChatInput().read(), "first\n  second")
 
     @unittest.skipIf(PromptSession is None, "optional prompt-toolkit is not installed")
-    def test_terminal_newlines_and_explicit_submit(self):
+    def test_terminal_enter_submits_and_shift_enter_sequences_insert_newlines(self):
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.output import DummyOutput
 
-        for newline in (b"\r", b"\x1b[13;2u"):
-            for send in (b"\x1bOQ", b"\x1b\r"):
-                with self.subTest(newline=newline, send=send), create_pipe_input() as pipe:
-                    session = PromptSession(multiline=True, key_bindings=prompt_bindings(),
-                                            input=pipe, output=DummyOutput())
-                    pipe.send_bytes(b"first" + newline + b"second" + send)
-                    self.assertEqual(session.prompt(), "first\nsecond")
+        for newline in (b"\x1b[13;2u", b"\x1b[27;2;13~", b"\n"):
+            with self.subTest(newline=newline), create_pipe_input() as pipe:
+                session = PromptSession(multiline=True, key_bindings=prompt_bindings(),
+                                        input=pipe, output=DummyOutput())
+                pipe.send_bytes(b"first" + newline + b"second\r")
+                self.assertEqual(session.prompt(), "first\nsecond")
