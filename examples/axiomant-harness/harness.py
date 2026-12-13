@@ -25,6 +25,14 @@ from terminal import Terminal, clean
 PROMPTS = json.loads(Path(__file__).with_name("workflows.json").read_text(encoding="utf-8"))
 MAX_TEXT = 24000
 DEFAULT_RESPONSE_RESERVE = 4096
+WRITER_ROLES = {"bootstrap", "test-engineer", "coder"}
+SHORT_PATCH_RETRY = (
+    "The provider cut off your last response before any tool from that response ran. "
+    "Earlier successful tool calls and staged changes are still present. "
+    "Continue from that state. Keep reasoning brief and call apply_patch immediately "
+    "with one small, complete change. Use additional tool turns for the remaining work. "
+    "After verification, give a short report."
+)
 LEGACY_VERIFICATION = ["mvn", "-o", "-B", "-Dmaven.repo.local=/opt/maven-repository", "verify"]
 CONSULTATIONS = {"consult_ux": "ux", "consult_security": "security", "inspect_code": "code-analysis"}
 
@@ -216,7 +224,8 @@ class Agent:
             else:
                 reason = type(error).__name__
             trace_phase("model.failed", elapsedSeconds=elapsed, phase=progress.phase, reason=reason)
-            raise ModelError(f"{label} {reason} after {elapsed:.1f}s ({progress.phase})") from error
+            error_type = ModelOutputLimit if isinstance(error, ModelOutputLimit) else ModelError
+            raise error_type(f"{label} {reason} after {elapsed:.1f}s ({progress.phase})") from error
 
         if not message.get("reasoning_content") and isinstance(message.get("reasoning"), str):
             message["reasoning_content"] = message["reasoning"]
@@ -242,6 +251,7 @@ class Agent:
     def run(self, role, context, tools, *, stop_after=None):
         messages = self.messages(role, context)
         definitions = [definition for definition, _ in tools.values()]
+        retried_short_patch = False
         for turn in range(1, 17):
             selected = self.budget.tool_context(messages, definitions)
             if selected is not messages:
@@ -252,7 +262,16 @@ class Agent:
             body = {"model": self.model, "messages": selected}
             if definitions:
                 body["tools"] = definitions
-            message = self.request(role, turn, body)
+            try:
+                message = self.request(role, turn, body)
+            except ModelOutputLimit:
+                if retried_short_patch or role not in WRITER_ROLES or "apply_patch" not in tools or turn == 16:
+                    raise
+                retried_short_patch = True
+                messages[0] = {**messages[0], "content": messages[0]["content"] + "\n\n" + SHORT_PATCH_RETRY}
+                self.event(role, "model.retry_short_patch", {"afterTurn": turn})
+                self.terminal.status(role, "Output cut off. Retrying once with a smaller patch.")
+                continue
             messages.append({"role": "assistant", **message})
             if not message.get("tool_calls"):
                 return message.get("content") or ""

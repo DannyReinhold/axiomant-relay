@@ -175,6 +175,12 @@ the input working copy are left intact. The output contains JSONL tool/model
 traces and accepted artifacts. An already approved ticket can be supplied
 with `--ticket` to skip chat.
 
+If a writing role hits the provider output limit, the harness retries once
+within that role with a request for a smaller patch. Earlier completed tool
+calls remain in effect. The truncated turn contributes no tool calls, and
+the retry does not increase the configured token budget.
+
+
 ## Resume a chat session
 
 The output directory may be reused. Session state — conversation history,
