@@ -38,16 +38,21 @@ LEGACY_VERIFICATION = ["mvn", "-o", "-B", "-Dmaven.repo.local=/opt/maven-reposit
 CONSULTATIONS = {"consult_ux": "ux", "consult_security": "security", "inspect_code": "code-analysis"}
 
 
-CHAT_HELP = """Chat commands
-  /tickets       List tickets and their status
-  /show ID       Show one ticket with its full specification
-  /drafts        Show all stored drafts as JSON
-  /status        Show session and execution settings
-  /thinking LEVEL   Set thinking effort (none, low, medium, high, provider)
-  /approve ID    Review execution settings and run an eligible draft
-  /retry         Retry the last failed planning request
-  /help          Show these commands
-  /quit          Exit and keep the session"""
+CHAT_HELP = [
+    ("Tickets", [
+        ("/tickets", "List titles, owners and dependencies"),
+        ("/show ID", "View the complete ticket"),
+        ("/drafts", "View all drafts as JSON"),
+        ("/approve ID", "Review execution settings and run an eligible draft"),
+    ]),
+    ("Session", [
+        ("/status", "View session and execution settings"),
+        ("/thinking LEVEL", "Set effort: none, low, medium, high or provider"),
+        ("/retry", "Retry the last failed planning request"),
+        ("/help", "Show these commands"),
+        ("/quit", "Exit and keep the session"),
+    ]),
+]
 
 
 def ticket_status(ticket, approved):
@@ -60,15 +65,15 @@ def ticket_status(ticket, approved):
 
 def print_tickets(drafts, approved, terminal):
     if not drafts:
-        print("No tickets saved.")
+        terminal.status("Tickets", "No tickets saved.")
         return
+    rows = []
     for key, ticket in drafts.items():
         state = ticket_status(ticket, approved)
-        details = f"{state} | {ticket.get('owner', '-')} | {ticket.get('title', '-')}"
-        blocked_by = sorted(set(ticket.get("dependsOn") or []) - approved)
-        if state == "blocked":
-            details += f" | waiting for {', '.join(blocked_by)}"
-        terminal.status(key, details)
+        blocked_by = sorted(set(ticket.get("dependsOn") or []) - approved) if state == "blocked" else []
+        rows.append((key, state, str(ticket.get("owner", "-")), str(ticket.get("title", "-")),
+                     ", ".join(blocked_by)))
+    terminal.ticket_table(rows)
 
 
 def command(args, *, data=None, timeout=30):
@@ -589,11 +594,15 @@ def main():
                 earlier = next((entry["settings"] for entry in reversed(list(execution_plans.values()))
                                 if entry["ticket"].get("owner") == ticket["owner"]), None)
                 proposal = propose_execution(agent, workspace, base, ticket, args.image, earlier)
-            print(f"Execution proposal for {clean(key)} at {base[:12]}")
-            print(json.dumps(proposal, indent=2, ensure_ascii=True))
-            print("Verification runs inside the selected Docker image with no network access from the container.")
+            agent.terminal.sections(f"Execution proposal · {key}", [
+                ("Write access", [("Implementation", "\n".join(proposal["implementation"])),
+                                  ("Tests", "\n".join(proposal["tests"]) or "None")]),
+                ("Verification", [("Image", proposal["image"]),
+                                   ("Arguments", json.dumps(proposal["verificationCommand"], ensure_ascii=True)),
+                                   ("Network", "Disabled inside the container"), ("Base", base[:12])]),
+            ], accent="yellow")
             if not confirm_execution(clean(key)):
-                print("Execution cancelled. The ticket is still a draft.")
+                agent.terminal.status("Execution cancelled", "The ticket is still a draft.", style="yellow")
                 agent.event("harness", "execution.cancelled", {"ticket": key})
                 return None
             execution_plans[key] = {"ticket": ticket, "base": base, "settings": proposal}
@@ -656,7 +665,7 @@ def main():
                 commands_with_argument = commands_with_id | {"/thinking"}
                 commands_without_arguments = {"/help", "/tickets", "/drafts", "/status", "/retry", "/quit"}
                 if action not in commands_with_argument | commands_without_arguments:
-                    print("Unknown command. Use /help.")
+                    agent.terminal.status("Unknown command", "Use /help to see available commands.", style="yellow")
                     continue
                 if action in commands_with_id and len(arguments) != 1:
                     print(f"Usage: {action} ID. Use /tickets to see ticket IDs.")
@@ -669,31 +678,41 @@ def main():
                         print("Usage: /thinking " + "|".join(THINKING_LEVELS))
                     else:
                         agent.thinking_level = arguments[0]
-                        print(f"Thinking: {agent.thinking_level}")
+                        agent.terminal.status("Thinking", agent.thinking_level, style="bold green")
                     continue
                 if action == "/quit":
                     break
                 if action == "/help":
-                    print(CHAT_HELP)
+                    agent.terminal.sections("Chat commands", CHAT_HELP)
                 elif action == "/tickets":
                     print_tickets(drafts, approved, agent.terminal)
                 elif action == "/drafts":
-                    print(json.dumps(drafts, indent=2, ensure_ascii=False))
+                    agent.terminal.json_document("Stored drafts", drafts)
                 elif action == "/status":
-                    print(f"Mode: {'planning and execution' if project and args.image else 'interactive execution approval' if project is None else 'planning only'}\n"
-                          f"Project: {args.project or '(open planning)'}\nBase: {base}\n"
-                          f"Tickets: {len(drafts)} saved, {len(approved)} implemented\n"
-                          f"Thinking: {agent.thinking_level}\nRetry pending: {'yes' if failed_turn else 'no'}\n"
-                          f"Session: {state_file}\nTrace: {agent.trace}")
+                    blocked = sum(ticket_status(ticket, approved) == "blocked" for ticket in drafts.values())
+                    ready = sum(ticket_status(ticket, approved) == "draft" for ticket in drafts.values())
+                    mode = "Interactive approval" if project is None else (
+                        "Configured execution" if args.image else "Planning only")
+                    agent.terminal.sections("Session status", [
+                        ("Execution", [("Mode", mode), ("Project", args.project or "Open project"),
+                                       ("Base commit", base)]),
+                        ("Tickets", [("Ready drafts", ready), ("Blocked", blocked),
+                                     ("Implemented", len(approved)),
+                                     ("Retry pending", "Yes" if failed_turn else "No")]),
+                        ("Model", [("Name", args.model), ("Thinking", agent.thinking_level),
+                                   ("Context window", f"{args.context_window:,} tokens"),
+                                   ("Response reserve", f"{args.response_reserve:,} tokens"),
+                                   ("Socket timeout", f"{timeout}s")]),
+                        ("Files", [("Session", state_file), ("Trace", agent.trace)]),
+                    ])
                 elif action in commands_with_id:
                     key = arguments[0]
                     ticket = drafts.get(key)
                     if ticket is None:
-                        print("Unknown ticket. Use /tickets to see ticket IDs.")
+                        agent.terminal.status("Ticket not found", "Use /tickets to see ticket IDs.", style="yellow")
                     elif action == "/show":
                         state = ticket_status(ticket, approved)
-                        print(f"{clean(key)} | {state}")
-                        print(json.dumps(ticket, indent=2, ensure_ascii=False))
+                        agent.terminal.ticket_details(key, state, ticket)
                     elif ticket_status(ticket, approved) != "draft":
                         print(f"Ticket {key} is {ticket_status(ticket, approved)}. Use /show {key} for details.")
                     else:
@@ -702,7 +721,7 @@ def main():
                         except (KeyError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
                             workspace.git("reset", "--hard", base)
                             agent.event("harness", "implementation.failed", str(error))
-                            print(f"Implementation failed: {error}")
+                            agent.terminal.status("Implementation failed", str(error), style="bold red")
                 elif action == "/retry":
                     if failed_turn is not None:
                         line = failed_turn

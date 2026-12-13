@@ -11,6 +11,8 @@ try:
     from rich.markdown import Markdown
     from rich.panel import Panel
     from rich.segment import Segments
+    from rich.syntax import Syntax
+    from rich.table import Table
     from rich.text import Text
 except ImportError:
     Console = None
@@ -44,6 +46,87 @@ class Terminal:
             line = Text(f"{label}  ", style="bold cyan")
             line.append(clean(message), style=style)
             self.console.print(line, highlight=False)
+
+    def sections(self, title, sections, *, accent="cyan"):
+        if self.console is None:
+            print(clean(title))
+            for heading, rows in sections:
+                print(f"  {heading}")
+                for label, value in rows:
+                    lines = clean(str(value)).split("\n")
+                    print(f"    {clean(label)}: {lines[0]}")
+                    for line in lines[1:]:
+                        print(f"      {line}")
+            return
+
+        blocks = []
+        for heading, rows in sections:
+            if blocks:
+                blocks.append(Text())
+            blocks.append(Text(heading, style=f"bold {accent}"))
+            grid = Table.grid(padding=(0, 2))
+            grid.add_column(style="dim", no_wrap=True)
+            grid.add_column(overflow="fold")
+            for label, value in rows:
+                grid.add_row(Text(f"  {clean(label)}"), Text(clean(str(value))))
+            blocks.append(grid)
+        self.console.print(Panel(Group(*blocks), title=Text(clean(title), style="bold"),
+                                 title_align="left", border_style=accent, padding=(0, 1)))
+
+    def ticket_table(self, rows):
+        if self.console is None:
+            for key, state, owner, title, waiting in rows:
+                self.status(clean(key), f"{state} | {owner} | {title}" +
+                            (f" | waiting for {waiting}" if waiting else ""))
+            return
+        table = Table(title="Tickets", title_justify="left", box=None, pad_edge=False,
+                      header_style="bold cyan", row_styles=["none", "on grey11"])
+        table.add_column("Ticket", style="bold", overflow="fold")
+        table.add_column("Status", no_wrap=True)
+        table.add_column("Owner", style="dim", overflow="fold")
+        table.add_column("Title / dependencies", ratio=1, overflow="fold")
+        for key, state, owner, title, waiting in rows:
+            style = {"draft": "cyan", "blocked": "yellow", "implemented": "green"}[state]
+            description = Text(clean(title))
+            if waiting:
+                description.append(f"\nWaiting for {clean(waiting)}", style="dim")
+            table.add_row(Text(clean(key)), Text(state, style=style), Text(clean(owner)), description)
+        self.console.print(table)
+
+    def ticket_details(self, key, state, ticket):
+        title = f"{key} · {state}"
+        if self.console is None:
+            print(f"{clean(key)} | {state}")
+            self.json_document(title, ticket)
+            return
+        labels = {"title": "Title", "owner": "Owner", "dependsOn": "Depends on",
+                  "specification": "Specification", "acceptance": "Acceptance", "outOfScope": "Out of scope"}
+        rows = []
+        for field in [*labels, *(name for name in ticket if name not in labels and name != "id")]:
+            if field not in ticket:
+                continue
+            value = ticket[field]
+            if isinstance(value, list):
+                value = "\n".join(
+                    "- " + (" · ".join(f"{part.capitalize()}: {text}" for part, text in item.items())
+                            if isinstance(item, dict) else str(item))
+                    for item in value
+                ) or "None"
+            elif not isinstance(value, str):
+                value = json.dumps(value, ensure_ascii=False)
+            rows.append((labels.get(field, field), value))
+        self.sections(title, [("Ticket details", rows)],
+                      accent={"draft": "cyan", "blocked": "yellow", "implemented": "green"}[state])
+
+    def json_document(self, title, value):
+        document = json.dumps(value, indent=2, ensure_ascii=False)
+        if self.console is None:
+            print(document)
+        else:
+            # JSON escapes C0 controls. Also remove terminal-specific C1 controls.
+            self.console.print(Panel(Syntax(clean(document), "json", theme="ansi_dark", word_wrap=True),
+                                     title=Text(clean(title), style="bold"), title_align="left",
+                                     border_style="cyan"))
 
     def tool_started(self, label, name, arguments, *, recipient=None):
         question = arguments.get("question") if isinstance(arguments, dict) else None
