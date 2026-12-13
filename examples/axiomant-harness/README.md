@@ -22,15 +22,24 @@ product or technology. The planner can consult specialists and save drafts
 with logical owner IDs. Use a fresh `--out` for a new product. Reusing an
 output directory restores its conversation and drafts.
 
-To execute drafts, restart with the same `--out`, an operator-supplied
-`--project` and a trusted Docker `--image`. A project file can omit `brief`
-and supply only an `owners` map and a `verificationCommand` argument array.
-Use the draft owner IDs as map keys and set their `implementation` and
-`tests` path lists. For example, a small web project might use
-`["index.html"]` for implementation, `["tests"]` for tests, and
-`["node", "--test", "tests/game.test.js"]` for verification, with Node in the
-image and that test file in the test plan. The command runs inside the existing
-offline container sandbox on a writable copy of the snapshot.
+Run `/approve ID` to prepare implementation inside the same session.
+The harness proposes the implementation and test paths, Docker image and
+verification command for that ticket. It displays the exact settings
+before making changes. Type `approve ID` at the confirmation prompt or
+press Enter to cancel. Docker is needed for execution, and an explicit
+`--image` overrides the proposed image name.
+
+Confirmed settings are saved with the ticket and base commit in `state.json`.
+A retry with an identical ticket and base reuses the proposal and asks for
+confirmation again. A new ticket can build on a previous plan for its owner,
+but its scope is reviewed separately. Tests can live outside a single-file
+deliverable. Verification runs in the existing offline container sandbox on a
+writable copy of the snapshot.
+
+For automated runs or a project with an existing ownership policy, explicitly
+pass `--project` and `--image`. A project file can omit `brief` and supply only
+an `owners` map and a `verificationCommand` argument array. Existing project
+files and `--ticket` runs continue to use their configured execution settings.
 
 ## Run the Vernac lending desk example
 

@@ -1,0 +1,69 @@
+"""Validate the operator-facing execution proposal for a ticket."""
+
+import re
+
+
+IMAGE_REFERENCE = re.compile(
+    r"[a-z0-9][a-z0-9._/-]*(?::[a-zA-Z0-9_.-]+)?(?:@sha256:[0-9a-f]{64})?"
+)
+WINDOWS_DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?", re.IGNORECASE)
+
+
+def validated_execution_plan(value, ticket, image_override=None):
+    if not isinstance(value, dict):
+        raise ValueError("Execution proposal must be a JSON object")
+
+    def paths(key):
+        raw = value.get(key)
+        if not isinstance(raw, list) or len(raw) > 40:
+            raise ValueError(f"{key} must be a list of repository-relative paths")
+        result = []
+        for path in raw:
+            if not isinstance(path, str) or not path or len(path) > 240:
+                raise ValueError(f"Invalid {key} path")
+            parts = path.split("/")
+            if any(not part or part in (".", "..") or part.casefold() == ".git"
+                   or part.endswith((".", " ")) or WINDOWS_DEVICE.fullmatch(part)
+                   or re.search(r'[\\:*?"<>|\x00-\x1f\x7f-\x9f]', part) for part in parts):
+                raise ValueError(f"Unsafe {key} path")
+            result.append(path)
+        return list(dict.fromkeys(result))
+
+    implementation = paths("implementation")
+    tests = paths("tests")
+    if not implementation:
+        raise ValueError("The proposal needs at least one implementation path")
+    bootstrap = ticket.get("kind") == "bootstrap"
+    if bootstrap and tests:
+        raise ValueError("Bootstrap uses implementation paths only; set tests to an empty list")
+    if not bootstrap and not tests:
+        raise ValueError("The proposal needs separate test paths for a regular ticket")
+
+    for implementation_path in implementation:
+        for test_path in tests:
+            left, right = implementation_path.casefold(), test_path.casefold()
+            if left == right or left.startswith(right + "/") or right.startswith(left + "/"):
+                raise ValueError("Implementation and test scopes must not overlap")
+
+    image = image_override if image_override is not None else value.get("image")
+    if not isinstance(image, str) or not IMAGE_REFERENCE.fullmatch(image):
+        raise ValueError("Provide a Docker image name or digest without flags")
+
+    command = value.get("verificationCommand")
+    if (not isinstance(command, list) or not 1 <= len(command) <= 32
+            or any(not isinstance(arg, str) or not arg.strip() or len(arg) > 4096
+                   or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in arg)
+                   for arg in command)
+            or command[0].startswith("-")):
+        raise ValueError("The verification command must be a list of executable arguments")
+
+    return {"implementation": implementation, "tests": tests, "image": image,
+            "verificationCommand": command}
+
+
+def execution_project(ticket, proposal):
+    owner = ticket["owner"]
+    return {
+        "owners": {owner: {key: proposal[key] for key in ("implementation", "tests")}},
+        "bootstrapOwner": owner if ticket.get("kind") == "bootstrap" else None,
+    }

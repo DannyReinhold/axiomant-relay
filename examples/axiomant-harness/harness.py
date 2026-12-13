@@ -18,6 +18,7 @@ import uuid
 from chat_input import ChatInput
 from model_stream import ModelError, ModelOutputLimit, Progress, check_finish_reason, read_stream
 from context_budget import ContextBudget, compact_history, dump
+from execution_plan import execution_project, validated_execution_plan
 from terminal import Terminal, clean
 
 
@@ -33,7 +34,7 @@ CHAT_HELP = """Chat commands
   /show ID       Show one ticket with its full specification
   /drafts        Show all stored drafts as JSON
   /status        Show session and execution settings
-  /approve ID    Run implementation for an executable draft
+  /approve ID    Review execution settings and run an eligible draft
   /retry         Retry the last failed planning request
   /help          Show these commands
   /quit          Exit and keep the session"""
@@ -238,7 +239,7 @@ class Agent:
         prompt = PROMPTS["planning"].get(role) or PROMPTS["implementation"][role]
         return [{"role": "system", "content": prompt}, {"role": "user", "content": dump(context)}]
 
-    def run(self, role, context, tools):
+    def run(self, role, context, tools, *, stop_after=None):
         messages = self.messages(role, context)
         definitions = [definition for definition, _ in tools.values()]
         for turn in range(1, 17):
@@ -281,6 +282,8 @@ class Agent:
                 self.event(role, "tool.result", {"name": name, "toolCallId": tool_id, "result": output,
                                                  "elapsedSeconds": duration, "failed": failed})
                 self.terminal.tool_finished(label, display_name, output, duration, failed)
+                if name == stop_after and not failed:
+                    return ""
                 messages.append({"role": "tool", "tool_call_id": tool_id, "content": json.dumps(output)})
         raise ModelError(f"{role} exhausted its model call budget")
 
@@ -373,6 +376,26 @@ def plan(agent, workspace, base, project, history, drafts, memory=None):
                     lambda older, summary: budget.estimate(summary_messages(older, summary)) + summary_tokens <= budget.window,
                     summarize)
     return agent.run("planner", context(history[memory["through"]:], memory["summary"]), tools)
+
+
+def propose_execution(agent, workspace, base, ticket, image, earlier):
+    proposal = {}
+
+    def submit(plan_json):
+        validated = validated_execution_plan(json.loads(plan_json), ticket, image)
+        proposal.clear()
+        proposal.update(validated)
+        return "Proposal validated. The operator must confirm it before execution."
+
+    tools = read_tools(workspace, base)
+    tools["propose_execution"] = (
+        tool("propose_execution", "Submit execution settings for operator confirmation", "plan_json"), submit,
+    )
+    agent.run("execution-plan", {"ticket": ticket, "imageOverride": image, "previousOwnerPlan": earlier},
+              tools, stop_after="propose_execution")
+    if not proposal:
+        raise ValueError("The agent supplied no valid execution proposal")
+    return proposal
 
 
 def implementation(agent, workspace, initial, project, ticket):
@@ -511,12 +534,13 @@ def main():
     memory = state.get("contextMemory", {"through": 0, "summary": ""})
     approved = set(state.get("approved", []))
     failed_turn = state.get("failedTurn")
+    execution_plans = state.get("executionPlans", {})
 
     def save_state():
         pending = state_file.with_suffix(".tmp")
         pending.write_text(json.dumps({"base": base, "history": history, "drafts": drafts,
                                        "approved": sorted(approved), "contextMemory": memory,
-                                       "failedTurn": failed_turn}, indent=2, ensure_ascii=False) + "\n",
+                                       "failedTurn": failed_turn, "executionPlans": execution_plans}, indent=2, ensure_ascii=False) + "\n",
                            encoding="utf-8")
         pending.replace(state_file)
 
@@ -526,16 +550,47 @@ def main():
         workspace = Workspace(path, args.image, verification)
         workspace.git("checkout", "--detach", base)
 
+        def select_execution(ticket):
+            key = ticket["id"]
+            cached = execution_plans.get(key)
+            if cached and cached.get("ticket") == ticket and cached.get("base") == base:
+                proposal = validated_execution_plan(cached["settings"], ticket, args.image)
+            else:
+                earlier = next((entry["settings"] for entry in reversed(list(execution_plans.values()))
+                                if entry["ticket"].get("owner") == ticket["owner"]), None)
+                proposal = propose_execution(agent, workspace, base, ticket, args.image, earlier)
+            print(f"Execution proposal for {clean(key)} at {base[:12]}")
+            print(json.dumps(proposal, indent=2, ensure_ascii=True))
+            print("Verification runs inside the selected Docker image with no network access from the container.")
+            try:
+                confirmation = input(f"Type approve {key} to start, or press Enter to cancel: ")
+            except (EOFError, KeyboardInterrupt):
+                confirmation = ""
+            if confirmation.strip() != f"approve {key}":
+                print("Execution cancelled. The ticket is still a draft.")
+                agent.event("harness", "execution.cancelled", {"ticket": key})
+                return None
+            execution_plans[key] = {"ticket": ticket, "base": base, "settings": proposal}
+            save_state()
+            agent.event("harness", "execution.approved", {"ticket": key, "base": base, **proposal})
+            return proposal
+
         def execute(ticket):
             nonlocal base
+            current_project = project
+            current_workspace = workspace
             if project is None:
-                raise ValueError("Planning-only session. Restart with the same --out, a project file declaring this ticket owner, and --image to execute")
-            if not args.image:
+                proposal = select_execution(ticket)
+                if proposal is None:
+                    return
+                current_project = execution_project(ticket, proposal)
+                current_workspace = Workspace(path, proposal["image"], proposal["verificationCommand"])
+            elif not args.image:
                 raise ValueError("Configure a trusted verification image with --image")
-            if ticket.get("owner") not in project["owners"]:
+            if ticket.get("owner") not in current_project["owners"]:
                 raise ValueError("Ticket owner is missing from the project configuration")
             workspace.git("reset", "--hard", base)
-            commit = implementation(agent, workspace, base, project, ticket)
+            commit = implementation(agent, current_workspace, base, current_project, ticket)
             ref = f"refs/relay/harness/{uuid.uuid4().hex}"
             workspace.git("push", "--", str(repository), f"{commit}:{ref}")
             result = {"artifact": {"baseCommit": base, "commit": commit}, "ref": ref, "ticket": ticket["id"]}
@@ -552,7 +607,7 @@ def main():
         print(f"Planner chat. Model socket timeout: {timeout}s. "
               f"Response limit: {args.response_reserve} tokens. Trace: {agent.trace}", flush=True)
         if project is None:
-            print("Open planning session. Describe what you want to build. Execution requires --project and --image.")
+            print("Open project. Describe what you want to build. /approve proposes execution settings for confirmation.")
         else:
             print(f"Project: {args.project}. Allowed owners: {', '.join(project['owners'])}")
         chat = ChatInput()
@@ -591,7 +646,7 @@ def main():
                 elif action == "/drafts":
                     print(json.dumps(drafts, indent=2, ensure_ascii=False))
                 elif action == "/status":
-                    print(f"Mode: {'planning and execution' if project and args.image else 'planning only'}\n"
+                    print(f"Mode: {'planning and execution' if project and args.image else 'interactive execution approval' if project is None else 'planning only'}\n"
                           f"Project: {args.project or '(open planning)'}\nBase: {base}\n"
                           f"Tickets: {len(drafts)} saved, {len(approved)} implemented\n"
                           f"Retry pending: {'yes' if failed_turn else 'no'}\n"
