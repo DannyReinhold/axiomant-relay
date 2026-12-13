@@ -529,7 +529,7 @@ def propose_execution(agent, workspace, base, ticket, image, earlier, unavailabl
     return proposal
 
 
-def implementation(agent, workspace, initial, project, ticket):
+def implementation(agent, workspace, initial, project, ticket, *, resume=None, save_checkpoint=None):
     owner = project["owners"][ticket["owner"]]
     all_tests = tuple(path for item in project["owners"].values() for path in item.get("tests", []))
     verification = workspace.verification_settings()
@@ -608,51 +608,77 @@ def implementation(agent, workspace, initial, project, ticket):
                               style="green" if passed else "yellow")
         return result
 
-    if ticket.get("kind") == "bootstrap":
-        if ticket["owner"] != project.get("bootstrapOwner"):
-            raise ValueError("Bootstrap requires the configured bootstrap owner")
-        commit, _ = write("bootstrap", initial, owner["implementation"], (), "")
-        if run_gate("bootstrap", commit)["exitCode"] != 0:
-            raise ValueError("Build verification failed. See the trace.")
-        return commit
+    bootstrap = ticket.get("kind") == "bootstrap"
+    if bootstrap and ticket["owner"] != project.get("bootstrapOwner"):
+        raise ValueError("Bootstrap requires the configured bootstrap owner")
 
-    test_base = initial
-    feedback = ""
-    coder_attempts = 0
-    max_coder_attempts = 3
-    for _ in range(3):
-        test_commit, test_report = write("test-engineer", test_base, owner["tests"], (), feedback)
-        verdict, _ = review("test-reviewer", test_report)
-        if verdict["decision"] != "approve":
-            test_base = test_commit
-            feedback = verdict["findings"]
-            continue
-        coder_base = test_commit
-        feedback = ""
-        while coder_attempts < max_coder_attempts:
-            coder_attempts += 1
-            commit, report = write("coder", coder_base, owner["implementation"], all_tests, feedback)
-            workspace.gate(test_commit, owner["implementation"], all_tests)
-            result = run_gate("coder", commit, coder_attempts)
+    state = resume or {"stage": "bootstrap" if bootstrap else "test-engineer", "head": initial,
+                       "testAttempts": 0, "coderAttempts": 0, "feedback": ""}
+    if resume:
+        workspace.git("reset", "--hard", state["head"])
+        agent.terminal.status("Checkpoint", f"Resuming at {state['stage']}")
+
+    def advance(stage, **updates):
+        state.update(stage=stage, **updates)
+        if save_checkpoint:
+            save_checkpoint(state.copy())
+
+    def repair_coder(result):
+        if state["coderAttempts"] >= 3:
+            raise ValueError("Verification gate still failing after three Coder attempts. See the trace.")
+        agent.terminal.status("Coder", f"Retrying failed checks ({3 - state['coderAttempts']} repair attempts left)")
+        advance("coder", feedback={"source": "verificationGate", **result})
+
+    while True:
+        stage = state["stage"]
+        head = state["head"]
+        if stage == "complete":
+            return head
+        if stage == "bootstrap":
+            commit, _ = write("bootstrap", head, owner["implementation"], (), state["feedback"])
+            advance("bootstrap-gate", head=commit)
+        elif stage == "bootstrap-gate":
+            if run_gate("bootstrap", head)["exitCode"] != 0:
+                raise ValueError("Build verification failed. See the trace.")
+            advance("complete")
+        elif stage == "test-engineer":
+            commit, report = write(stage, head, owner["tests"], (), state["feedback"])
+            advance("test-reviewer", head=commit, report=report, testAttempts=state["testAttempts"] + 1)
+        elif stage == "test-reviewer":
+            verdict, _ = review(stage, state["report"])
+            if verdict["decision"] == "approve":
+                advance("coder", testCommit=head, feedback="")
+            elif state["testAttempts"] >= 3:
+                raise ValueError("Test review budget exhausted")
+            else:
+                advance("test-engineer", feedback=verdict["findings"])
+        elif stage == "coder":
+            commit, report = write(stage, head, owner["implementation"], all_tests, state["feedback"])
+            workspace.gate(state["testCommit"], owner["implementation"], all_tests)
+            advance("coder-gate", head=commit, report=report, coderAttempts=state["coderAttempts"] + 1)
+        elif stage == "coder-gate":
+            result = run_gate("coder", head, state["coderAttempts"])
             if result["exitCode"] == 0:
-                verdict, result = review("reviewer", report, result)
-                if result["exitCode"] == 0:
-                    if verdict["decision"] == "approve":
-                        return commit
-                    feedback = verdict["findings"]
-                    if verdict["decision"] == "tests" and coder_attempts < max_coder_attempts:
-                        workspace.git("reset", "--hard", test_commit)
-                        test_base = test_commit
-                        break
+                advance("reviewer", gate=result)
+            else:
+                repair_coder(result)
+        elif stage == "reviewer":
+            verdict, result = review(stage, state["report"], state["gate"])
             if result["exitCode"] != 0:
-                if coder_attempts == max_coder_attempts:
-                    raise ValueError("Verification gate still failing after three Coder attempts. See the trace.")
-                feedback = {"source": "verificationGate", **result}
-                agent.terminal.status("Coder", f"Retrying failed checks ({max_coder_attempts - coder_attempts} repair attempts left)")
-            coder_base = commit
+                repair_coder(result)
+            elif verdict["decision"] == "approve":
+                advance("complete")
+            elif state["coderAttempts"] >= 3:
+                raise ValueError("Implementation review budget exhausted after three Coder attempts.")
+            elif verdict["decision"] == "tests":
+                if state["testAttempts"] >= 3:
+                    raise ValueError("Test review budget exhausted")
+                workspace.git("reset", "--hard", state["testCommit"])
+                advance("test-engineer", head=state["testCommit"], feedback=verdict["findings"])
+            else:
+                advance("coder", feedback=verdict["findings"])
         else:
-            raise ValueError("Implementation review budget exhausted after three Coder attempts.")
-    raise ValueError("Test review budget exhausted")
+            raise ValueError(f"Unknown ticket checkpoint stage: {stage}")
 
 
 def main():
@@ -711,12 +737,14 @@ def main():
     approved = set(state.get("approved", []))
     failed_turn = state.get("failedTurn")
     execution_plans = state.get("executionPlans", {})
+    workflow_checkpoints = state.get("workflowCheckpoints", {})
 
     def save_state():
         pending = state_file.with_suffix(".tmp")
         pending.write_text(json.dumps({"base": base, "history": history, "drafts": drafts,
                                        "approved": sorted(approved), "contextMemory": memory,
-                                       "failedTurn": failed_turn, "executionPlans": execution_plans}, indent=2, ensure_ascii=False) + "\n",
+                                       "failedTurn": failed_turn, "executionPlans": execution_plans,
+                                       "workflowCheckpoints": workflow_checkpoints}, indent=2, ensure_ascii=False) + "\n",
                            encoding="utf-8")
         pending.replace(state_file)
 
@@ -767,8 +795,39 @@ def main():
             if ticket.get("owner") not in current_project["owners"]:
                 raise ValueError("Ticket owner is missing from the project configuration")
             workspace.git("reset", "--hard", base)
+            key = ticket["id"]
+            identity = {"ticket": ticket, "base": base, "repository": str(repository),
+                        "project": current_project, "verification": current_workspace.verification_settings()}
+            saved = workflow_checkpoints.get(key)
+            resume = None
+            if saved:
+                if saved["identity"] == identity:
+                    try:
+                        workspace.git("fetch", "--no-tags", "--", str(repository), saved["ref"])
+                        if workspace.git("rev-parse", "FETCH_HEAD").strip() == saved["workflow"]["head"]:
+                            resume = saved["workflow"]
+                    except subprocess.CalledProcessError:
+                        agent.terminal.status("Checkpoint", "Saved Git reference unavailable.", style="yellow")
+                if resume is None:
+                    workflow_checkpoints.pop(key)
+                    save_state()
+                    agent.terminal.status("Checkpoint", "Starting over because the saved checkpoint cannot be reused.", style="yellow")
+
+            def save_checkpoint(progress):
+                previous = workflow_checkpoints.get(key)
+                if previous and previous["workflow"]["head"] == progress["head"]:
+                    ref = previous["ref"]
+                else:
+                    ref = f"refs/relay/harness-checkpoints/{uuid.uuid4().hex}"
+                    workspace.git("push", "--", str(repository), f"{progress['head']}:{ref}")
+                workflow_checkpoints[key] = {"identity": identity, "ref": ref, "workflow": progress}
+                save_state()
+                agent.event("harness", "workflow.checkpoint_saved",
+                            {"ticket": key, "commit": progress["head"], "nextStage": progress["stage"]})
+
             try:
-                commit = implementation(agent, current_workspace, base, current_project, ticket)
+                commit = implementation(agent, current_workspace, base, current_project, ticket,
+                                        resume=resume, save_checkpoint=save_checkpoint)
             except VerificationEnvironmentError as error:
                 if project is None:
                     execution_plans[ticket["id"]]["verificationFailure"] = str(error)
@@ -781,6 +840,7 @@ def main():
                 print(json.dumps(result), file=file)
             print(json.dumps(result))
             approved.add(ticket["id"])
+            workflow_checkpoints.pop(key, None)
             base = commit
             save_state()
 
@@ -870,7 +930,7 @@ def main():
                             workspace.git("reset", "--hard", base)
                             agent.event("harness", "implementation.cancelled", {"ticket": key})
                             agent.terminal.status("Execution interrupted",
-                                                  "Workspace restored. Use /approve to try the ticket again.",
+                                                  "Workspace restored. Use /approve to resume from the last saved workflow step.",
                                                   style="yellow")
                         except (KeyError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
                             workspace.git("reset", "--hard", base)

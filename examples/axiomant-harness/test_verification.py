@@ -95,3 +95,24 @@ class CoderGateTest(unittest.TestCase):
         self.assertEqual(self.implementation([0, 1, 0], rerun=True), "commit")
         self.assertEqual(self.roles[-4:], ["coder", "reviewer", "coder", "reviewer"])
         self.assertEqual(self.feedback[1]["exitCode"], 1)
+
+    def test_resume_final_review_skips_test_coder_and_gate(self):
+        state = {"stage": "reviewer", "head": "verified", "testCommit": "tested",
+                 "testAttempts": 1, "coderAttempts": 3, "report": "coder finished",
+                 "gate": {"exitCode": 0, "log": "passed"}}
+        project = {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}}
+
+        def review(role, context, tools):
+            self.assertEqual(role, "reviewer")
+            self.assertEqual(context["verificationGate"], state["gate"])
+            tools["submit_verdict"][1](decision="approve", findings="OK")
+
+        self.agent.run.side_effect = review
+        saved = []
+        self.assertEqual(implementation(self.agent, self.workspace, "base", project, {"owner": "game"},
+                                        resume=state, save_checkpoint=saved.append), "verified")
+        self.agent.run.assert_called_once()
+        self.workspace.git.assert_called_once_with("reset", "--hard", "verified")
+        self.workspace.verify.assert_not_called()
+        self.assertEqual(saved[-1]["stage"], "complete")
+        self.assertEqual(saved[-1]["coderAttempts"], 3)

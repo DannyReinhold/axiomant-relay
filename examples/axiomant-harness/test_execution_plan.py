@@ -51,18 +51,22 @@ class ExecutionApprovalTest(unittest.TestCase):
 
             attempts = []
 
-            def implement(agent, workspace, initial, project, ticket):
+            def implement(agent, workspace, initial, project, ticket, *, resume, save_checkpoint):
                 self.assertEqual(workspace.git("status", "--porcelain"), "")
                 attempts.append(ticket["id"])
                 if len(attempts) == 1:
-                    (workspace.path / "index.html").write_text("unfinished", encoding="utf-8")
+                    (workspace.path / "index.html").write_text("verified", encoding="utf-8")
                     workspace.git("add", "index.html")
+                    workspace.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Verified")
+                    save_checkpoint({"stage": "reviewer", "head": workspace.git("rev-parse", "HEAD").strip()})
                     raise KeyboardInterrupt
+                self.assertEqual(resume["stage"], "reviewer")
+                self.assertEqual(workspace.git("show", f"{resume['head']}:index.html"), "verified")
                 self.assertEqual(workspace.image, PLAN["image"])
                 self.assertEqual(workspace.verification, PLAN["verificationCommand"])
                 self.assertEqual(project["owners"][TICKET["owner"]]["implementation"], ["index.html"])
                 self.assertEqual(json.loads(state.read_text())["executionPlans"][TICKET["id"]]["base"], base)
-                return initial
+                return resume["head"]
 
             def plan(agent, workspace, base, project, history, drafts, memory):
                 saved = json.loads(state.read_text())
@@ -80,8 +84,11 @@ class ExecutionApprovalTest(unittest.TestCase):
                 "harness.implementation", side_effect=implement
             ) as implementation, patch("builtins.input", side_effect=[
                 "try planning", "/retry", "/approve PACMAN-001", "n",
-                "/approve PACMAN-001", "", "/approve PACMAN-001", "", "/quit",
+                "/approve PACMAN-001", "", "/quit", "/approve PACMAN-001", "", "/quit",
             ]), contextlib.redirect_stdout(io.StringIO()) as output:
+                harness.main()
+                self.assertEqual(json.loads(state.read_text())["workflowCheckpoints"][TICKET["id"]]["workflow"]["stage"],
+                                 "reviewer")
                 harness.main()
 
             self.assertEqual(planner.call_count, 2)
@@ -90,3 +97,4 @@ class ExecutionApprovalTest(unittest.TestCase):
             self.assertIn("Execution interrupted", output.getvalue())
             self.assertIn("Planning interrupted", output.getvalue())
             self.assertEqual(json.loads(state.read_text())["approved"], [TICKET["id"]])
+            self.assertEqual(json.loads(state.read_text())["workflowCheckpoints"], {})

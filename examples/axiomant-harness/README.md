@@ -209,10 +209,17 @@ the retry does not increase the configured token budget.
 In interactive mode, Ctrl+C interrupts the current model request or ticket
 execution and returns to the prompt. Drafts created before the interruption
 are saved. Use `/retry` to repeat an interrupted planning request or enter
-a corrected request. Interrupted implementation restores the temporary Git
-workspace to the last completed ticket. Use `/approve ID` to start that ticket
-again. Whether a model server stops computing when the HTTP connection closes
-depends on the server.
+a corrected request. During implementation, the harness checkpoints completed
+test, coding, verification and review steps. It stores the next step and
+remaining attempt counters in the session and keeps the source commit under
+a local `refs/relay/harness-checkpoints/` Git ref.
+
+Use `/approve ID` with the same `--out` to resume, even after restarting the
+harness. A checkpoint is reused for the same ticket, base, repository and
+execution settings. Work from the interrupted step is discarded and that step
+starts again. For example, an interrupted final review resumes review on the
+verified commit. Whether a model server stops computing when the HTTP
+connection closes depends on the server.
 
 
 After each Coder attempt, the harness checks the write scope and runs the
