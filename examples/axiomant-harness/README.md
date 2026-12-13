@@ -17,6 +17,12 @@ python3 examples/axiomant-harness/harness.py \
   --model MODEL_ID --out /tmp/axiomant-new-project
 ```
 
+When launched from a Git working tree, omit `--repository` to use that
+repository. A new session defaults to its current HEAD if `--base` is omitted.
+The harness keeps changes in its isolated checkout and publishes completed
+tickets to the target repository as Git refs.
+
+
 Describe the product in chat. Omitting `--project` starts with no predefined
 product or technology. The planner can consult specialists and save drafts
 with logical owner IDs. Use a fresh `--out` for a new product. Reusing an
@@ -200,10 +206,13 @@ the input working copy are left intact. The output contains JSONL tool/model
 traces and accepted artifacts. An already approved ticket can be supplied
 with `--ticket` to skip chat.
 
-If a writing role hits the provider output limit, the harness retries once
-within that role with a request for a smaller patch. Earlier completed tool
-calls remain in effect. The truncated turn contributes no tool calls, and
-the retry does not increase the configured token budget.
+If a writing role hits the provider output limit, the harness asks for a
+smaller patch. For Test Engineer recovery it requests one bounded
+`append_test` call with thinking disabled when supported. A successful
+recovery can resume normal test work. At most three append recoveries are
+possible per role invocation, subject to the overall turn limit. A second
+consecutive truncation ends the attempt. Earlier completed tool calls remain
+in effect within that invocation, and the token limit stays unchanged.
 
 
 In interactive mode, Ctrl+C interrupts the current model request or ticket

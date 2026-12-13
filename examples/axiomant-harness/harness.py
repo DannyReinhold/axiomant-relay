@@ -368,35 +368,62 @@ class Agent:
     def run(self, role, context, tools, *, stop_after=None):
         messages = self.messages(role, context)
         definitions = [definition for definition, _ in tools.values()]
-        retried_short_patch = False
+        short_patch_retries = 0
+        recovering_append = False
+        append_recovery = role == "test-engineer" and "append_test" in tools
         for turn in range(1, 17):
-            selected = self.budget.tool_context(messages, definitions)
+            active_tools = {"append_test": tools["append_test"]} if recovering_append else tools
+            active_definitions = [tools["append_test"][0]] if recovering_append else definitions
+            selected = self.budget.tool_context(messages, active_definitions)
             if selected is not messages:
                 self.event(role, "context.compacted", {"turn": turn,
-                           "beforeTokens": self.budget.estimate(messages, definitions),
-                           "afterTokens": self.budget.estimate(selected, definitions)})
+                           "beforeTokens": self.budget.estimate(messages, active_definitions),
+                           "afterTokens": self.budget.estimate(selected, active_definitions)})
                 self.terminal.status(role, "Compacted prior tool context")
             body = {"model": self.model, "messages": selected}
-            if definitions:
-                body["tools"] = definitions
+            if active_definitions:
+                body["tools"] = active_definitions
+            if recovering_append:
+                body["tool_choice"] = {"type": "function", "function": {"name": "append_test"}}
+                if self.thinking_level != "provider":
+                    body["reasoning_effort"] = "none"
             try:
                 message = self.request(role, turn, body)
             except ModelOutputLimit:
-                if retried_short_patch or role not in WRITER_ROLES or "apply_patch" not in tools or turn == 16:
+                limit = 3 if append_recovery else 1
+                if (recovering_append or short_patch_retries >= limit or role not in WRITER_ROLES
+                        or "apply_patch" not in tools or turn == 16):
                     raise
-                retried_short_patch = True
+                short_patch_retries += 1
+                recovering_append = append_recovery
                 guidance = SHORT_PATCH_RETRY
-                if "append_test" in tools:
+                if append_recovery:
                     guidance = (
-                        "The provider cut off the last response; no tool from it ran. Keep earlier successful changes. "
-                        "Call append_test immediately with a tiny standalone section, at most 1200 UTF-8 bytes. "
-                        "Start with one import and assertion or one helper. Use a separate call for each additional "
-                        "section. Do not generate the whole test file in one response."
+                        "The last response was cut off before any of its tools ran. Keep earlier changes. "
+                        "Use append_test for exactly one small complete test or helper, at most 1200 UTF-8 bytes. "
+                        "Continue the remaining criteria in later turns. Do not write a preamble."
                     )
-                messages[0] = {**messages[0], "content": messages[0]["content"] + "\n\n" + guidance}
-                self.event(role, "model.retry_short_patch", {"afterTurn": turn})
-                self.terminal.status(role, "Output cut off. Retrying once with a smaller patch.")
+                if short_patch_retries == 1:
+                    messages[0] = {**messages[0], "content": messages[0]["content"] + "\n\n" + guidance}
+                self.event(role, "model.retry_short_patch", {"afterTurn": turn, "recovery": short_patch_retries,
+                                                             "forcedTool": "append_test" if append_recovery else None})
+                retry = "Retrying with one append_test call." if append_recovery else "Retrying once with a smaller patch."
+                self.terminal.status(role, f"Output cut off. {retry}")
                 continue
+            except ModelError as error:
+                cause = error.__cause__
+                if not recovering_append or not isinstance(cause, HTTPError) or cause.code not in (400, 422):
+                    raise
+                # Some compatible endpoints reject named tool choice or disabled thinking.
+                fallback = {key: value for key, value in body.items()
+                            if key not in ("tool_choice", "reasoning_effort")}
+                self.event(role, "model.recovery_provider_fallback", {"turn": turn})
+                message = self.request(role, turn, fallback)
+            if recovering_append:
+                calls = message.get("tool_calls") or []
+                if len(calls) != 1 or calls[0]["function"]["name"] != "append_test":
+                    raise ModelError("The provider did not return the required single append_test recovery call.")
+                recovering_append = False
             messages.append({"role": "assistant", **message})
             if not message.get("tool_calls"):
                 return message.get("content") or ""
@@ -404,7 +431,7 @@ class Agent:
                 name = call["function"]["name"]
                 tool_id = call["id"]
                 self.event(role, "tool.proposed", call)
-                display_name = name if name in tools else "unknown tool"
+                display_name = name if name in active_tools else "unknown tool"
                 label = f"{role} #{turn}"
                 raw_arguments = call["function"]["arguments"]
                 arguments = raw_arguments
@@ -418,7 +445,7 @@ class Agent:
                 try:
                     if not isinstance(arguments, dict):
                         raise ValueError("Expected tool arguments as a JSON object")
-                    output = tools[name][1](**arguments)
+                    output = active_tools[name][1](**arguments)
                 except (KeyError, TypeError, ValueError, OSError, ModelError, subprocess.SubprocessError) as error:
                     output = {"error": str(error)}
                     failed = True
@@ -787,8 +814,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repository", type=Path, required=True)
-    parser.add_argument("--base", required=True, help="pinned Git commit")
+    parser.add_argument("--repository", type=Path, help="target Git repository (default: current directory)")
+    parser.add_argument("--base", help="pinned Git commit (default: repository HEAD for a new session)")
     parser.add_argument("--project", type=Path, help="optional project brief and execution configuration")
     parser.add_argument("--model", required=True)
     parser.add_argument("--image", help="trusted image containing the configured verification tools")
@@ -820,8 +847,13 @@ def main():
         parser.error("verificationCommand must be a nonempty list of nonblank arguments")
     if args.ticket and not project:
         parser.error("--ticket requires --project with execution settings")
-    repository = args.repository.resolve(strict=True)
-    if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", args.base):
+    repository = (args.repository or Path.cwd()).resolve(strict=True)
+    if args.repository is None:
+        try:
+            repository = Path(command(["git", "-C", str(repository), "rev-parse", "--show-toplevel"]).strip())
+        except subprocess.CalledProcessError:
+            parser.error("Start inside a Git working tree or supply --repository")
+    if args.base and not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", args.base):
         parser.error("--base requires a full commit ID")
     args.out.mkdir(parents=True, exist_ok=True)
     timeout = args.model_timeout or (600 if args.local else 180)
@@ -835,6 +867,11 @@ def main():
         print(f"Resuming session in {args.out}: base={state.get('base')}, "
               f"drafts={len(state.get('drafts', {}))}, approved={len(state.get('approved', []))}", flush=True)
     base = state.get("base") or args.base
+    if not base:
+        try:
+            base = command(["git", "-C", str(repository), "rev-parse", "--verify", "HEAD^{commit}"]).strip()
+        except subprocess.CalledProcessError:
+            parser.error("The repository needs an initial commit or an explicit --base")
     history = state.get("history", [])
     drafts = state.get("drafts", {})
     memory = state.get("contextMemory", {"through": 0, "summary": ""})

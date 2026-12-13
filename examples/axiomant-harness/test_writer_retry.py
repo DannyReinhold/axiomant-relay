@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -50,3 +51,39 @@ class WriterRetryTest(unittest.TestCase):
                 with self.assertRaises(ModelOutputLimit):
                     agent.run("coder", {}, tools)
             self.assertEqual(request.call_count, 2)
+
+    def test_test_engineer_forces_append_in_each_recovery_and_resumes_normal_tools(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"RELAY_MODEL_ENDPOINT": "http://127.0.0.1:1"}
+        ), contextlib.redirect_stdout(io.StringIO()):
+            agent = Agent("fixture", Path(directory) / "trace.jsonl", plain=True)
+            sent = []
+            appended = []
+
+            def append_call(call_id):
+                return {"tool_calls": [{"id": call_id, "function": {"name": "append_test",
+                        "arguments": json.dumps({"path": "tests/t.js", "text": call_id})}}]}
+
+            replies = iter([ModelOutputLimit("length"), append_call("first"), ModelOutputLimit("length"),
+                            append_call("second"), {"content": "done"}])
+
+            def request(role, turn, body):
+                sent.append(body)
+                reply = next(replies)
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
+
+            agent.request = request
+            tools = {
+                "apply_patch": (tool("apply_patch", "Write patch", "patch"), lambda patch: self.fail()),
+                "append_test": (tool("append_test", "Append test", "path", "text"),
+                                lambda path, text: appended.append(text) or "appended"),
+            }
+            self.assertEqual(agent.run("test-engineer", {}, tools), "done")
+            self.assertEqual(appended, ["first", "second"])
+            for index in (1, 3):
+                self.assertEqual(sent[index]["reasoning_effort"], "none")
+                self.assertEqual(sent[index]["tool_choice"]["function"]["name"], "append_test")
+                self.assertEqual([item["function"]["name"] for item in sent[index]["tools"]], ["append_test"])
+            self.assertNotIn("tool_choice", sent[-1])
