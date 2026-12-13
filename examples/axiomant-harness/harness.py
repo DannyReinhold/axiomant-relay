@@ -3,6 +3,7 @@
 
 import argparse
 from datetime import datetime, timezone
+from difflib import unified_diff
 from http.client import HTTPException
 import json
 import os
@@ -186,6 +187,30 @@ class Workspace:
             raise
         return "Patch applied and path gate passed"
 
+    def append_test(self, path, text, base, allowed, forbidden):
+        if (not isinstance(path, str) or not re.fullmatch(r"[A-Za-z0-9_./-]+", path)
+                or any(part.casefold() in ("", ".", "..", ".git") for part in path.split("/"))):
+            raise ValueError("Provide a simple repository-relative test path")
+        if not matches(path, allowed) or matches(path, forbidden):
+            raise ValueError(f"Path gate denied {path}")
+        if not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > 1200 or "\x00" in text:
+            raise ValueError("Append a single small section of at most 1200 UTF-8 bytes")
+        staged = self.git("ls-files", "--stage", "--", path)
+        old = ""
+        if staged:
+            if len(staged.splitlines()) != 1 or staged.split()[0] not in ("100644", "100755"):
+                raise ValueError("Only ordinary staged files can be appended")
+            old = self.git("show", f":{path}")
+            if "\x00" in old or (old and not old.endswith("\n")):
+                raise ValueError("Use apply_patch for files without a final newline or with binary data")
+        new = old + (text if text.endswith("\n") else text + "\n")
+
+        def lines(value):
+            return [line + "\n" for line in value[:-1].split("\n")] if value else []
+
+        patch = "".join(unified_diff(lines(old), lines(new), f"a/{path}" if staged else "/dev/null", f"b/{path}"))
+        return self.apply(patch, base, allowed, forbidden)
+
     def git_apply(self, patch, *, check=False):
         args = ["git", "-C", str(self.path), "apply", "--index"]
         if check:
@@ -360,7 +385,15 @@ class Agent:
                 if retried_short_patch or role not in WRITER_ROLES or "apply_patch" not in tools or turn == 16:
                     raise
                 retried_short_patch = True
-                messages[0] = {**messages[0], "content": messages[0]["content"] + "\n\n" + SHORT_PATCH_RETRY}
+                guidance = SHORT_PATCH_RETRY
+                if "append_test" in tools:
+                    guidance = (
+                        "The provider cut off the last response; no tool from it ran. Keep earlier successful changes. "
+                        "Call append_test immediately with a tiny standalone section, at most 1200 UTF-8 bytes. "
+                        "Start with one import and assertion or one helper. Use a separate call for each additional "
+                        "section. Do not generate the whole test file in one response."
+                    )
+                messages[0] = {**messages[0], "content": messages[0]["content"] + "\n\n" + guidance}
                 self.event(role, "model.retry_short_patch", {"afterTurn": turn})
                 self.terminal.status(role, "Output cut off. Retrying once with a smaller patch.")
                 continue
@@ -588,6 +621,12 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             tool("apply_patch", "Apply a unified diff against current staged content; after a context mismatch, read_file before retrying", "patch"),
             lambda patch: workspace.apply(patch, base, allowed, forbidden),
         )
+        if role == "test-engineer":
+            tools["append_test"] = (
+                tool("append_test", "Create or append one small text section (up to 1200 UTF-8 bytes) in an approved test file",
+                     "path", "text"),
+                lambda path, text: workspace.append_test(path, text, base, allowed, forbidden),
+            )
         tools["verify"] = (tool("verify", "Run the exact verification command from context.verification in the approved image"), verify)
         tools["submit_work"] = (tool("submit_work", "Finish this role with a concise handoff", "summary"), submit_work)
         role_context = {**context, "allowedPaths": allowed,

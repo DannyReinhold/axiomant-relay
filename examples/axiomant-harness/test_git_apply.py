@@ -34,3 +34,15 @@ class GitApplyTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Path gate denied"):
             self.workspace.apply(patch, self.base, ["other.txt"], [])
         self.assertEqual(self.workspace.git("show", ":probe.txt"), "alpha\nbeta\n")
+
+    def test_append_creates_and_extends_one_staged_test(self):
+        path = "tests/example.js"
+        self.workspace.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Fixture")
+        base = self.workspace.git("rev-parse", "HEAD").strip()
+        self.workspace.append_test(path, "const x = 1;", base, ["tests"], [])
+        self.workspace.append_test(path, "assert.equal(x, 1);", base, ["tests"], [])
+        self.assertEqual(self.workspace.git("show", f":{path}"), "const x = 1;\nassert.equal(x, 1);\n")
+        with self.assertRaisesRegex(ValueError, "Path gate denied"):
+            self.workspace.append_test("index.html", "bad", base, ["tests"], [])
+        with self.assertRaisesRegex(ValueError, "1200"):
+            self.workspace.append_test(path, "x" * 1201, base, ["tests"], [])
