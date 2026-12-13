@@ -81,6 +81,17 @@ class CoderGateTest(unittest.TestCase):
                               {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}},
                               {"id": "TICKET-1", "owner": "game"}, save_checkpoint=save_checkpoint)
 
+    def test_coder_and_final_reviewer_receive_approved_test_handoff(self):
+        self.implementation([1, 0])
+        calls = {call.args[0]: call for call in self.agent.run.call_args_list}
+        coder = calls["coder"].args[1]
+        reviewer = calls["reviewer"].args[1]
+        self.assertEqual(coder["approvedTests"], {"commit": "commit", "findings": "Ticket requirement checked",
+                                                  "report": "finished"})
+        self.assertEqual(reviewer["approvedTests"], coder["approvedTests"])
+        self.assertEqual(reviewer["diffBase"], coder["approvedTests"]["commit"])
+        self.assertEqual(calls["coder"].kwargs["stop_after"], "submit_work")
+
     def test_red_coder_gate_returns_log_to_coder_before_reviewer_runs(self):
         self.assertEqual(self.implementation([1, 1, 0]), "commit")
         self.assertEqual(self.roles, ["test-engineer", "test-reviewer", "coder", "coder", "reviewer"])

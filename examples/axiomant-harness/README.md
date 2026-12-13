@@ -255,6 +255,22 @@ python3 examples/axiomant-harness/harness.py \
   --image vernac-build:latest --out /tmp/axiomant-harness-01   # same --out again
 ```
 
+### Focused role handoffs
+
+The standard path keeps the test and implementation gates. Writers finish
+with a short handoff. The Coder and final Reviewer receive the approved test
+commit and findings. The final review diff starts at that test commit. Long
+verification logs are summarized by excerpt in the role context and available
+in full through a read-only tool. The harness performs the mandatory checks;
+writer calls to `verify` are useful for specific troubleshooting.
+
+Deployment is an on-demand Planner consultation for runtime, rollout or
+migration questions. It uses read-only repository tools and does not deploy.
+Keep established business and architecture decisions in the ticket or
+reference their source. A straightforward local change can follow the
+standard path without deployment consultation or extra concept documents.
+
+
 ## Automated comparison
 
 Use the [Vernac experiment](../../experiments/vernac/README.md) with

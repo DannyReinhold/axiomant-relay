@@ -35,7 +35,8 @@ SHORT_PATCH_RETRY = (
     "After verification, give a short report."
 )
 LEGACY_VERIFICATION = ["mvn", "-o", "-B", "-Dmaven.repo.local=/opt/maven-repository", "verify"]
-CONSULTATIONS = {"consult_ux": "ux", "consult_security": "security", "inspect_code": "code-analysis"}
+CONSULTATIONS = {"consult_ux": "ux", "consult_security": "security", "inspect_code": "code-analysis",
+                 "consult_deployment": "deployment"}
 
 
 CHAT_HELP = [
@@ -422,7 +423,7 @@ def plan(agent, workspace, base, project, history, drafts, memory=None, *, escal
                 raise ModelError(f"{worker} is unavailable for this planning turn")
             context = {"question": question, "projectBrief": project.get("brief") if project else None}
             try:
-                return agent.run(worker, context, read_tools(workspace, base) if worker == "code-analysis" else {})
+                return agent.run(worker, context, read_tools(workspace, base) if worker in ("code-analysis", "deployment") else {})
             except ModelError:
                 unavailable.add(worker)
                 raise
@@ -539,6 +540,18 @@ def propose_execution(agent, workspace, base, ticket, image, earlier, unavailabl
     return proposal
 
 
+def gate_context(result, tools):
+    """Include compact evidence and make a long log available on demand."""
+    log = result.get("log") or ""
+    if len(log) <= 1800:
+        return result
+    tools["read_gate_log"] = (
+        tool("read_gate_log", "Read the recorded verification log without rerunning the check"),
+        lambda: log,
+    )
+    return {**result, "log": log[:600] + "\n[Middle omitted; use read_gate_log.]\n" + log[-1200:]}
+
+
 def implementation(agent, workspace, initial, project, ticket, *, resume=None, save_checkpoint=None):
     owner = project["owners"][ticket["owner"]]
     all_tests = tuple(path for item in project["owners"].values() for path in item.get("tests", []))
@@ -561,23 +574,37 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             agent.event("verification", "environment.failed", {**verification, "error": str(error)})
             raise
 
-    def write(role, base, allowed, forbidden, feedback):
-        tools = read_tools(workspace, initial)
+    def write(role, base, allowed, forbidden, feedback, approved_tests=None):
+        tools = read_tools(workspace, base)
+        handoff = {}
+
+        def submit_work(summary):
+            if not isinstance(summary, str) or not summary.strip() or len(summary) > 1600:
+                raise ValueError("Provide a concise handoff of at most 1600 characters")
+            handoff["summary"] = summary.strip()
+            return "Handoff recorded"
+
         tools["apply_patch"] = (
             tool("apply_patch", "Apply a unified diff against current staged content; after a context mismatch, read_file before retrying", "patch"),
             lambda patch: workspace.apply(patch, base, allowed, forbidden),
         )
         tools["verify"] = (tool("verify", "Run the exact verification command from context.verification in the approved image"), verify)
-        report = agent.run(role, {**context, "allowedPaths": allowed, "feedback": feedback}, tools)
+        tools["submit_work"] = (tool("submit_work", "Finish this role with a concise handoff", "summary"), submit_work)
+        role_context = {**context, "allowedPaths": allowed,
+                        "feedback": gate_context(feedback, tools) if isinstance(feedback, dict) else feedback}
+        if approved_tests is not None:
+            role_context["approvedTests"] = approved_tests
+        report = agent.run(role, role_context, tools, stop_after="submit_work")
+        report = handoff.get("summary", report)
         workspace.gate(base, allowed, forbidden)
         if not any(workspace.changes(base)):
             raise ValueError(f"{role} produced no changes")
         agent.event(role, "gate.passed", {"base": base, "paths": workspace.changes(base)})
         workspace.git("-c", "user.name=Relay Harness", "-c", "user.email=harness@localhost",
                       "-c", "core.hooksPath=/dev/null", "commit", "-m", f"{ticket['id']}: {role}")
-        return workspace.git("rev-parse", "HEAD").strip(), report
+        return workspace.git("rev-parse", "HEAD").strip(), (report or "")[:1600]
 
-    def review(role, preceding, verified):
+    def review(role, preceding, verified, *, base, head, approved_tests=None):
         verdict = {}
         valid = {"approve", "changes", "escalate"}
         if role == "reviewer":
@@ -591,12 +618,15 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             verdict.update(decision=decision, findings=findings)
             return "Verdict recorded"
 
-        tools = read_tools(workspace, initial)
+        tools = read_tools(workspace, base)
         choices = ", ".join(sorted(valid))
         tools["submit_verdict"] = (tool("submit_verdict", f"Record one decision ({choices}) and concrete findings",
                                         "decision", "findings"), submit)
-        agent.run(role, {**context, "preceding": preceding, "verificationGate": verified},
-                  tools, stop_after="submit_verdict")
+        role_context = {**context, "preceding": preceding, "verificationGate": gate_context(verified, tools),
+                        "diffBase": base, "reviewCommit": head}
+        if approved_tests is not None:
+            role_context["approvedTests"] = approved_tests
+        agent.run(role, role_context, tools, stop_after="submit_verdict")
         if not verdict:
             raise ValueError(f"{role} supplied no verdict")
         agent.event(role, "review.verdict", verdict)
@@ -675,15 +705,18 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 repair_tests("test-gate", {"source": "verificationGate", "expected": "red", **result}, result)
         elif stage == "test-reviewer":
             result = state["redGate"]
-            verdict = review(stage, state["report"], result)
+            verdict = review(stage, state["report"], result, base=initial, head=head)
             if verdict["decision"] == "approve":
-                advance("coder", testCommit=head, feedback="")
+                approved_tests = {"commit": head, "findings": verdict["findings"][:1600],
+                                  "report": state["report"][:1600]}
+                advance("coder", testCommit=head, approvedTests=approved_tests, feedback="")
             elif verdict["decision"] == "escalate":
                 escalate(stage, verdict["findings"], result)
             else:
                 repair_tests(stage, verdict["findings"], result)
         elif stage == "coder":
-            commit, report = write(stage, head, owner["implementation"], all_tests, state["feedback"])
+            commit, report = write(stage, head, owner["implementation"], all_tests, state["feedback"],
+                                   state.get("approvedTests"))
             workspace.gate(state["testCommit"], owner["implementation"], all_tests)
             advance("coder-gate", head=commit, report=report, coderAttempts=state["coderAttempts"] + 1)
         elif stage == "coder-gate":
@@ -694,7 +727,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 repair_coder(result)
         elif stage == "reviewer":
             result = state["gate"]
-            verdict = review(stage, state["report"], result)
+            verdict = review(stage, state["report"], result, base=state["testCommit"], head=head,
+                             approved_tests=state.get("approvedTests"))
             if verdict["decision"] == "approve":
                 advance("complete")
             elif verdict["decision"] == "escalate":
