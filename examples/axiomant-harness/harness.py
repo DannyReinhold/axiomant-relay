@@ -378,15 +378,27 @@ def main():
     repository = args.repository.resolve(strict=True)
     if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", args.base):
         parser.error("--base requires a full commit ID")
-    args.out.mkdir(parents=True)
+    args.out.mkdir(parents=True, exist_ok=True)
     timeout = args.model_timeout or (600 if args.local else 180)
     agent = Agent(args.model, args.out / "trace.jsonl", timeout=timeout,
                   stream=not args.no_stream, show_reasoning=not args.hide_reasoning, plain=args.plain,
                   stream_usage=args.stream_usage)
-    base = args.base
-    history = []
-    drafts = {}
-    approved = set()
+    state_file = args.out / "state.json"
+    state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
+    if state:
+        print(f"Resuming session in {args.out}: base={state.get('base')}, "
+              f"drafts={len(state.get('drafts', {}))}, approved={len(state.get('approved', []))}", flush=True)
+    base = state.get("base") or args.base
+    history = state.get("history", [])
+    drafts = state.get("drafts", {})
+    approved = set(state.get("approved", []))
+
+    def save_state():
+        pending = state_file.with_suffix(".tmp")
+        pending.write_text(json.dumps({"base": base, "history": history, "drafts": drafts,
+                                       "approved": sorted(approved)}, indent=2, ensure_ascii=False) + "\n",
+                           encoding="utf-8")
+        pending.replace(state_file)
 
     with tempfile.TemporaryDirectory(prefix="axiomant-harness-") as directory:
         path = Path(directory) / "workspace"
@@ -406,12 +418,15 @@ def main():
             print(json.dumps(result))
             approved.add(ticket["id"])
             base = commit
+            save_state()
 
         if args.ticket:
             execute(json.loads(args.ticket.read_text(encoding="utf-8")))
             return
         print(f"Planner chat. Model socket timeout: {timeout}s. Trace: {agent.trace}", flush=True)
         print("/drafts lists drafts, /approve ID runs implementation, /retry retries a failed turn, /quit exits.")
+        print("Session state (drafts, history, approved tickets, base commit) is saved to state.json; "
+              "restart with the same --out to resume.")
         failed_turn = None
         while True:
             try:
@@ -453,6 +468,7 @@ def main():
                 continue
             history.extend((operator, {"role": "planner", "text": answer}))
             failed_turn = None
+            save_state()
 
 
 if __name__ == "__main__":

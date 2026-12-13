@@ -108,6 +108,20 @@ the input working copy are left intact. The output contains JSONL tool/model
 traces and accepted artifacts. An already approved ticket can be supplied
 with `--ticket` to skip chat.
 
+## Resume a chat session
+
+The output directory may be reused. Session state — conversation history,
+ticket drafts, approved tickets and the current base commit — is saved to
+`state.json` in the output directory after every turn. Quit with `/quit`
+and restart with the same `--out` to continue where you left off:
+
+```sh
+python3 examples/axiomant-harness/harness.py \
+  --repository /path/to/disposable.git --base FULL_COMMIT_ID \
+  --project examples/axiomant-harness/project.json --model MODEL_ID \
+  --image vernac-build:latest --out /tmp/axiomant-harness-01   # same --out again
+```
+
 ## Automated comparison
 
 Use the [Vernac experiment](../../experiments/vernac/README.md) with
