@@ -215,6 +215,15 @@ again. Whether a model server stops computing when the HTTP connection closes
 depends on the server.
 
 
+After each Coder attempt, the harness checks the write scope and runs the
+approved verification command before invoking the Reviewer. A failing check
+returns its exit code and log to the Coder. The initial attempt and up to two
+repairs share one budget across the ticket, including review-driven changes.
+Both reviewers can run the approved command on a disposable copy. The final
+Reviewer receives the successful gate result and may rerun it if needed.
+A failed rerun also prevents approval. Toolchain failures stop execution.
+
+
 ## Resume a chat session
 
 The output directory may be reused. Session state — conversation history,

@@ -566,8 +566,9 @@ def implementation(agent, workspace, initial, project, ticket):
                       "-c", "core.hooksPath=/dev/null", "commit", "-m", f"{ticket['id']}: {role}")
         return workspace.git("rev-parse", "HEAD").strip(), report
 
-    def review(role, preceding):
+    def review(role, preceding, verified=None):
         verdict = {}
+        latest_verification = verified
 
         def submit(decision, findings):
             valid = {"approve", "changes"}
@@ -578,53 +579,79 @@ def implementation(agent, workspace, initial, project, ticket):
             verdict.update(decision=decision, findings=findings)
             return "Verdict recorded"
 
+        def verify_review():
+            nonlocal latest_verification
+            latest_verification = verify()
+            return latest_verification
+
         tools = read_tools(workspace, initial)
+        tools["verify"] = (tool("verify", "Run the approved verification command on a disposable copy"), verify_review)
         tools["submit_verdict"] = (tool("submit_verdict", "Record your decision and concrete findings", "decision", "findings"), submit)
-        agent.run(role, {**context, "preceding": preceding}, tools)
+        review_context = {**context, "preceding": preceding}
+        if verified is not None:
+            review_context["verificationGate"] = verified
+        agent.run(role, review_context, tools)
+        if verified is not None and latest_verification["exitCode"] != 0:
+            return verdict, latest_verification
         if not verdict:
             raise ValueError(f"{role} supplied no verdict")
         print(f"{role}: {verdict['decision']} — {verdict['findings']}")
-        return verdict
+        return verdict, latest_verification
 
-    def check_build():
+    def run_gate(stage, commit, attempt=None):
+        agent.terminal.status("Verification gate", f"Running approved checks after {stage}")
         result = verify()
-        agent.event("verification", "build.completed", result)
-        if result["exitCode"] != 0:
-            raise ValueError("Build verification failed. See the trace.")
+        passed = result["exitCode"] == 0
+        agent.event("verification", "build.completed",
+                    {**result, "stage": stage, "commit": commit, "attempt": attempt})
+        agent.terminal.status("Verification gate", "Passed" if passed else f"Failed (exit {result['exitCode']})",
+                              style="green" if passed else "yellow")
+        return result
 
     if ticket.get("kind") == "bootstrap":
         if ticket["owner"] != project.get("bootstrapOwner"):
             raise ValueError("Bootstrap requires the configured bootstrap owner")
         commit, _ = write("bootstrap", initial, owner["implementation"], (), "")
-        check_build()
+        if run_gate("bootstrap", commit)["exitCode"] != 0:
+            raise ValueError("Build verification failed. See the trace.")
         return commit
 
     test_base = initial
     feedback = ""
+    coder_attempts = 0
+    max_coder_attempts = 3
     for _ in range(3):
         test_commit, test_report = write("test-engineer", test_base, owner["tests"], (), feedback)
-        verdict = review("test-reviewer", test_report)
+        verdict, _ = review("test-reviewer", test_report)
         if verdict["decision"] != "approve":
             test_base = test_commit
             feedback = verdict["findings"]
             continue
         coder_base = test_commit
         feedback = ""
-        for _ in range(3):
+        while coder_attempts < max_coder_attempts:
+            coder_attempts += 1
             commit, report = write("coder", coder_base, owner["implementation"], all_tests, feedback)
             workspace.gate(test_commit, owner["implementation"], all_tests)
-            verdict = review("reviewer", report)
-            if verdict["decision"] == "approve":
-                check_build()
-                return commit
-            feedback = verdict["findings"]
-            if verdict["decision"] == "tests":
-                workspace.git("reset", "--hard", test_commit)
-                test_base = test_commit
-                break
+            result = run_gate("coder", commit, coder_attempts)
+            if result["exitCode"] == 0:
+                verdict, result = review("reviewer", report, result)
+                if result["exitCode"] == 0:
+                    if verdict["decision"] == "approve":
+                        return commit
+                    feedback = verdict["findings"]
+                    if verdict["decision"] == "tests" and coder_attempts < max_coder_attempts:
+                        workspace.git("reset", "--hard", test_commit)
+                        test_base = test_commit
+                        break
+            if result["exitCode"] != 0:
+                if coder_attempts == max_coder_attempts:
+                    raise ValueError("Verification gate still failing after three Coder attempts. See the trace.")
+                feedback = {"source": "verificationGate", **result}
+                agent.terminal.status("Coder", f"Retrying failed checks ({max_coder_attempts - coder_attempts} repair attempts left)")
             coder_base = commit
         else:
-            raise ValueError("Implementation review budget exhausted")
+            raise ValueError("Implementation review budget exhausted after three Coder attempts.")
     raise ValueError("Test review budget exhausted")
 
 
