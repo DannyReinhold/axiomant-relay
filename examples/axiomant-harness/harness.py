@@ -92,13 +92,14 @@ def tool(name, description, *parameters):
 
 
 class Agent:
-    def __init__(self, model, trace, *, timeout=180, stream=True, show_reasoning=True, plain=False):
+    def __init__(self, model, trace, *, timeout=180, stream=True, show_reasoning=True, plain=False, stream_usage=False):
         self.model = model
         self.trace = trace
         self.endpoint = os.environ["RELAY_MODEL_ENDPOINT"]
         self.key = os.getenv("RELAY_MODEL_KEY")
         self.timeout = timeout
         self.stream = stream
+        self.stream_usage = stream_usage
         self.show_reasoning = show_reasoning
         self.terminal = Terminal(plain=plain)
 
@@ -115,6 +116,8 @@ class Agent:
             headers["Authorization"] = f"Bearer {self.key}"
         if self.stream:
             body["stream"] = True
+            if self.stream_usage:
+                body["stream_options"] = {"include_usage": True}
             headers["Accept"] = "text/event-stream, application/json"
         self.event(role, "model.requested", {**body, "callId": call_id})
         request = Request(self.endpoint, json.dumps(body).encode(), headers)
@@ -125,7 +128,8 @@ class Agent:
 
         progress = Progress(label, 10, self.show_reasoning,
                             lambda elapsed: trace_phase("model.first_output", elapsedSeconds=elapsed),
-                            self.terminal)
+                            self.terminal, prompt_chars=len(json.dumps(
+                                [body["messages"], body.get("tools", [])], ensure_ascii=False)))
         try:
             with progress, urlopen(request, timeout=self.timeout) as response:
                 elapsed = round(time.monotonic() - started, 3)
@@ -133,6 +137,7 @@ class Agent:
                 progress.activity("response headers received; waiting for model output")
                 progress.status(f"response headers after {elapsed:.1f}s")
                 if response.headers.get_content_type() == "text/event-stream":
+                    progress.streaming = True
                     message, usage = read_stream(response, progress)
                 else:
                     result = json.load(response)
@@ -143,6 +148,7 @@ class Agent:
                     if not isinstance(message, dict):
                         raise ModelError("Provider returned an invalid assistant message")
                     usage = result.get("usage")
+                    progress.update_usage(usage)
                     for key in ("reasoning_content", "content"):
                         fragment = message.get(key)
                         if key == "reasoning_content" and not fragment:
@@ -170,9 +176,13 @@ class Agent:
             message["reasoning_content"] = message["reasoning"]
         visible = {key: message[key] for key in ("content", "tool_calls", "reasoning_content") if key in message}
         elapsed = round(time.monotonic() - started, 3)
-        trace_phase("model.responded", message=visible, usage=usage, elapsedSeconds=elapsed)
+        metrics = progress.metrics()
+        trace_phase("model.responded", message=visible, usage=usage, elapsedSeconds=elapsed, metrics=metrics)
         tokens = ", ".join(f"{key}={value}" for key, value in (usage or {}).items() if key.endswith("_tokens"))
         summary = f", {tokens}" if tokens else ""
+        rate = metrics.get("observedCompletionTokensPerSecond")
+        if rate is not None:
+            summary += f", {rate:.1f} tok/s observed"
         self.terminal.status(label, f"completed in {elapsed:.1f}s{summary}")
         return visible
 
@@ -360,6 +370,7 @@ def main():
     parser.add_argument("--no-stream", action="store_true", help="use JSON responses with endpoints without SSE support")
     parser.add_argument("--hide-reasoning", action="store_true", help="hide provider reasoning in the terminal")
     parser.add_argument("--plain", action="store_true", help="disable styled terminal output")
+    parser.add_argument("--stream-usage", action="store_true", help="request provider token counts in SSE streams")
     args = parser.parse_args()
     if args.model_timeout is not None and args.model_timeout <= 0:
         parser.error("--model-timeout must be positive")
@@ -370,7 +381,8 @@ def main():
     args.out.mkdir(parents=True)
     timeout = args.model_timeout or (600 if args.local else 180)
     agent = Agent(args.model, args.out / "trace.jsonl", timeout=timeout,
-                  stream=not args.no_stream, show_reasoning=not args.hide_reasoning, plain=args.plain)
+                  stream=not args.no_stream, show_reasoning=not args.hide_reasoning, plain=args.plain,
+                  stream_usage=args.stream_usage)
     base = args.base
     history = []
     drafts = {}

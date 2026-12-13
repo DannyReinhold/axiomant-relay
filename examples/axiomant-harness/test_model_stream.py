@@ -59,5 +59,18 @@ class StreamingTest(unittest.TestCase):
         self.assertLess(log.index("What roles may check out a copy?"), log.index("request sent"))
 
 
+    def test_footer_distinguishes_estimated_context_from_provider_counts(self):
+        progress = Progress("planner #1", 10, True, lambda _: None, prompt_chars=4000)
+        self.assertIn("ctx ~1,000 tok", progress.footer(progress.started))
+        progress.streaming = True
+        progress.text_started = progress.first_at = progress.started
+        progress.text_chars = 120
+        self.assertIn("~15.0 text tok/s", progress.footer(progress.started + 2))
+        progress.update_usage({"prompt_tokens": 820, "completion_tokens": 30})
+        footer = progress.footer(progress.started + 2)
+        self.assertIn("ctx 820 tok", footer)
+        self.assertNotIn("ctx ~", footer)
+
+
 if __name__ == "__main__":
     unittest.main()

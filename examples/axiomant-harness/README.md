@@ -55,6 +55,22 @@ provider-supplied thinking. Tool calls show compact argument and result previews
 status and duration. Full tool payloads remain in `trace.jsonl`. Redirected
 output, terminals without rendering support and `--plain` use text output.
 
+During each model request, the interactive view pins a status row below the
+stream. It shows the active role, elapsed time, input context size, time
+to first output and a live rate for streamed text. A tilde marks estimates
+based on four characters per token. This can differ considerably for code,
+JSON and different tokenizers. The context value includes message history
+and tool definitions. Actual prompt tokens replace the estimate when reported.
+
+Use `--stream-usage` if your endpoint supports the Chat Completions
+`stream_options.include_usage` option. With provider completion counts,
+the final summary can report observed tokens per second from the first output
+to completion. This includes transport delays and differs from server-side
+generation timing. The live text estimate covers streamed reasoning and
+answer text. Counts, elapsed time and observed rates are available in the
+trace when reported or calculable.
+
+
 ### Observe a local model
 
 Add `--local` to the harness command for a 600-second model socket timeout.

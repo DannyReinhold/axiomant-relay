@@ -1,6 +1,7 @@
 """Chat Completions streaming and terminal progress for the local harness."""
 
 import json
+import math
 import threading
 import time
 
@@ -37,6 +38,7 @@ def read_stream(response, progress):
             raise ModelError("Provider reported a stream error")
         if chunk.get("usage") is not None:
             usage = chunk["usage"]
+            progress.update_usage(usage)
         choices = chunk.get("choices") or []
         if not choices:
             continue
@@ -74,7 +76,7 @@ def read_stream(response, progress):
 
 
 class Progress:
-    def __init__(self, label, interval, show_reasoning, on_first, terminal=None):
+    def __init__(self, label, interval, show_reasoning, on_first, terminal=None, *, prompt_chars=None):
         self.label = label
         self.interval = interval
         self.show_reasoning = show_reasoning
@@ -82,12 +84,19 @@ class Progress:
         self.started = self.last_activity = time.monotonic()
         self.phase = "waiting for response headers"
         self.terminal = terminal if terminal is not None else Terminal(plain=True)
-        self.first = False
+        self.first_at = None
+        self.text_started = None
+        self.text_chars = 0
+        self.prompt_chars = prompt_chars
+        self.usage = None
+        self.streaming = False
+        self.last_notice = self.started
         self.lock = threading.Lock()
         self.stop = threading.Event()
 
     def __enter__(self):
         self.terminal.status(self.label, "request sent")
+        self.terminal.begin(self.footer(self.started))
         self.thread = threading.Thread(target=self.heartbeat, daemon=True)
         self.thread.start()
         return self
@@ -103,30 +112,73 @@ class Progress:
             self.last_activity = time.monotonic()
             if output:
                 self.record_first()
+            self.terminal.refresh(self.footer(self.last_activity))
 
     def record_first(self):
-        if not self.first:
-            self.first = True
-            self.on_first(round(self.last_activity - self.started, 3))
+        if self.first_at is None:
+            self.first_at = self.last_activity
+            self.on_first(round(self.first_at - self.started, 3))
+
+    def update_usage(self, usage):
+        with self.lock:
+            self.usage = usage
+            self.terminal.refresh(self.footer(time.monotonic()), force=True)
 
     def delta(self, channel, fragment):
         with self.lock:
             self.last_activity = time.monotonic()
             self.phase = "receiving model output"
             self.record_first()
-            if channel == "reasoning_content" and not self.show_reasoning:
-                return
-            self.terminal.delta(self.label, channel, fragment)
+            if self.streaming:
+                if self.text_started is None:
+                    self.text_started = self.last_activity
+                self.text_chars += len(fragment)
+            if channel != "reasoning_content" or self.show_reasoning:
+                self.terminal.delta(self.label, channel, fragment)
+            self.terminal.refresh(self.footer(self.last_activity))
+
+    def metrics(self):
+        usage = self.usage if isinstance(self.usage, dict) else {}
+        metrics = {}
+        if self.first_at is not None:
+            metrics["firstOutputSeconds"] = round(self.first_at - self.started, 3)
+        if self.prompt_chars is not None:
+            metrics["estimatedPromptTokens"] = math.ceil(self.prompt_chars / 4)
+        tokens = usage.get("completion_tokens")
+        if self.streaming and isinstance(tokens, int) and self.first_at is not None:
+            duration = time.monotonic() - self.first_at
+            if duration >= 1:
+                metrics["observedCompletionTokensPerSecond"] = round(tokens / duration, 1)
+        return metrics
+
+    def footer(self, now):
+        columns = [self.label, f"{now - self.started:.0f}s"]
+        usage = self.usage if isinstance(self.usage, dict) else {}
+        if isinstance(usage.get("prompt_tokens"), int):
+            columns.append(f"ctx {usage['prompt_tokens']:,} tok")
+        elif self.prompt_chars is not None:
+            columns.append(f"ctx ~{math.ceil(self.prompt_chars / 4):,} tok")
+        if self.first_at is not None:
+            columns.append(f"first {self.first_at - self.started:.1f}s")
+        if self.text_started is not None and now - self.text_started >= 1:
+            columns.append(f"~{self.text_chars / (4 * (now - self.text_started)):.1f} text tok/s")
+        if now - self.last_activity >= 2 or self.first_at is None:
+            columns.append(self.phase)
+        return " | ".join(columns)
 
     def status(self, message):
         with self.lock:
             self.terminal.status(self.label, message)
 
     def heartbeat(self):
-        while not self.stop.wait(self.interval):
+        rich = self.terminal.console is not None
+        while not self.stop.wait(0.5 if rich else self.interval):
             with self.lock:
                 now = time.monotonic()
-                if now - self.last_activity >= self.interval:
-                    if self.terminal.console is None:
+                if rich:
+                    self.terminal.refresh(self.footer(now), force=True)
+                if now - max(self.last_activity, self.last_notice) >= self.interval:
+                    if not rich:
                         self.terminal.finish()
-                    self.terminal.status(self.label, f"{self.phase} ({now - self.started:.0f}s)")
+                        self.terminal.status(self.label, self.footer(now).partition(" | ")[2])
+                    self.last_notice = now

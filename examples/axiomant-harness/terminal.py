@@ -2,13 +2,15 @@
 
 import json
 import re
+from itertools import chain
 import time
 
 try:
-    from rich.console import Console
+    from rich.console import Console, Group
     from rich.live import Live
     from rich.markdown import Markdown
     from rich.panel import Panel
+    from rich.segment import Segments
     from rich.text import Text
 except ImportError:
     Console = None
@@ -32,6 +34,8 @@ class Terminal:
         self.channel = None
         self.live = None
         self.fragments = []
+        self.footer = ""
+        self.updated = 0.0
 
     def status(self, label, message, *, style="dim"):
         if self.console is None:
@@ -69,28 +73,46 @@ class Terminal:
         else:
             self.console.print(Text(text, style="dim"), highlight=False)
 
+    def begin(self, footer):
+        if self.console is None:
+            return
+        self.live = Live(console=self.console, auto_refresh=False, transient=True,
+                         redirect_stdout=False, redirect_stderr=False)
+        self.live.start()
+        self.refresh(footer, force=True)
+
+    def refresh(self, footer, *, force=False):
+        if self.live is None:
+            return
+        self.footer = footer
+        now = time.monotonic()
+        if not force and now - self.updated < 0.12:
+            return
+        status = Text(footer, style="bold cyan on grey11", no_wrap=True, overflow="ellipsis")
+        if self.channel is None:
+            view = status
+        else:
+            # Keep the last part of long answers in view and reserve the last row for status.
+            lines = self.console.render_lines(self.panel(), new_lines=True)
+            visible = max(0, self.console.height - 2)
+            view = Group(Segments(chain.from_iterable(lines[-visible:])), status) if visible else status
+        self.live.update(view, refresh=True)
+        self.updated = now
+
     def delta(self, label, channel, fragment):
         title = "thinking" if channel == "reasoning_content" else "response"
         if self.channel != channel:
-            self.finish()
+            self.finish_channel()
             self.channel = channel
-            if self.console is None:
+            if self.live is None:
                 print(f"[{label}] {title}: ", end="", flush=True)
             else:
-                self.live = Live(console=self.console, auto_refresh=False, transient=True,
-                                 redirect_stdout=False, redirect_stderr=False)
-                self.updated = 0.0
                 self.title = f"{label} · {title.upper()}"
-                self.live.start()
 
-        if self.console is None:
+        if self.live is None:
             print(clean(fragment), end="", flush=True)
-            return
-        self.fragments.append(clean(fragment))
-        now = time.monotonic()
-        if now - self.updated >= 0.12:
-            self.live.update(self.panel(), refresh=True)
-            self.updated = now
+        else:
+            self.fragments.append(clean(fragment))
 
     def panel(self, *, incomplete=False):
         text = "".join(self.fragments)
@@ -99,14 +121,18 @@ class Terminal:
         return Panel(body, title=Text(self.title + (" · INTERRUPTED" if incomplete else "")),
                      title_align="left", border_style="bright_black" if thinking else "cyan")
 
-    def finish(self, *, incomplete=False):
+    def finish_channel(self, *, incomplete=False):
         if self.channel is None:
             return
         if self.live is None:
             print(flush=True)
         else:
-            self.live.stop()
             self.console.print(self.panel(incomplete=incomplete))
-            self.live = None
             self.fragments.clear()
         self.channel = None
+
+    def finish(self, *, incomplete=False):
+        self.finish_channel(incomplete=incomplete)
+        if self.live is not None:
+            self.live.stop()
+            self.live = None
