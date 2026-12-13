@@ -76,7 +76,7 @@ def read_stream(response, progress):
 
 
 class Progress:
-    def __init__(self, label, interval, show_reasoning, on_first, terminal=None, *, prompt_chars=None):
+    def __init__(self, label, interval, show_reasoning, on_first, terminal=None, *, prompt_chars=None, prompt_estimate=None, input_limit=None):
         self.label = label
         self.interval = interval
         self.show_reasoning = show_reasoning
@@ -87,7 +87,10 @@ class Progress:
         self.first_at = None
         self.text_started = None
         self.text_chars = 0
-        self.prompt_chars = prompt_chars
+        self.prompt_estimate = prompt_estimate
+        if prompt_estimate is None and prompt_chars is not None:
+            self.prompt_estimate = math.ceil(prompt_chars / 4)
+        self.input_limit = input_limit
         self.usage = None
         self.streaming = False
         self.last_notice = self.started
@@ -142,8 +145,14 @@ class Progress:
         metrics = {}
         if self.first_at is not None:
             metrics["firstOutputSeconds"] = round(self.first_at - self.started, 3)
-        if self.prompt_chars is not None:
-            metrics["estimatedPromptTokens"] = math.ceil(self.prompt_chars / 4)
+        if self.prompt_estimate is not None:
+            metrics["estimatedPromptTokens"] = self.prompt_estimate
+        if self.input_limit is not None:
+            prompt_tokens = usage.get("prompt_tokens")
+            if type(prompt_tokens) is int:
+                metrics["remainingInputTokens"] = max(0, self.input_limit - prompt_tokens)
+            elif self.prompt_estimate is not None:
+                metrics["estimatedRemainingInputTokens"] = max(0, self.input_limit - self.prompt_estimate)
         tokens = usage.get("completion_tokens")
         if self.streaming and isinstance(tokens, int) and self.first_at is not None:
             duration = time.monotonic() - self.first_at
@@ -156,8 +165,15 @@ class Progress:
         usage = self.usage if isinstance(self.usage, dict) else {}
         if isinstance(usage.get("prompt_tokens"), int):
             columns.append(f"ctx {usage['prompt_tokens']:,} tok")
-        elif self.prompt_chars is not None:
-            columns.append(f"ctx ~{math.ceil(self.prompt_chars / 4):,} tok")
+        elif self.prompt_estimate is not None:
+            columns.append(f"ctx ~{self.prompt_estimate:,} tok")
+        if self.input_limit is not None:
+            prompt_tokens = usage.get("prompt_tokens")
+            actual = type(prompt_tokens) is int
+            used = prompt_tokens if actual else self.prompt_estimate
+            if used is not None:
+                mark = "" if actual else "~"
+                columns.append(f"free {mark}{max(0, self.input_limit - used):,} tok")
         if self.first_at is not None:
             columns.append(f"first {self.first_at - self.started:.1f}s")
         if self.text_started is not None and now - self.text_started >= 1:

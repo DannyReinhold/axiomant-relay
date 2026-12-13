@@ -16,6 +16,7 @@ from urllib.request import Request, urlopen
 import uuid
 
 from model_stream import ModelError, Progress, read_stream
+from context_budget import ContextBudget, compact_history, dump
 from terminal import Terminal
 
 
@@ -95,7 +96,7 @@ def tool(name, description, *parameters):
 
 
 class Agent:
-    def __init__(self, model, trace, *, timeout=180, stream=True, show_reasoning=True, plain=False, stream_usage=False):
+    def __init__(self, model, trace, *, timeout=180, stream=True, show_reasoning=True, plain=False, stream_usage=False, budget=None):
         self.model = model
         self.trace = trace
         self.endpoint = os.environ["RELAY_MODEL_ENDPOINT"]
@@ -105,6 +106,7 @@ class Agent:
         self.stream_usage = stream_usage
         self.show_reasoning = show_reasoning
         self.terminal = Terminal(plain=plain)
+        self.budget = budget if budget is not None else ContextBudget(16384, 2048)
 
     def event(self, role, kind, value):
         with self.trace.open("a", encoding="utf-8") as log:
@@ -113,6 +115,10 @@ class Agent:
 
     def request(self, role, turn, body):
         label = f"{role} #{turn}"
+        estimate = self.budget.estimate(body["messages"], body.get("tools", []))
+        if estimate + body.get("max_tokens", self.budget.reserve) > self.budget.window:
+            raise ModelError(f"{label} needs about {estimate} input tokens. Shorten the request or raise --context-window.")
+        body.setdefault("max_tokens", self.budget.reserve)
         call_id = uuid.uuid4().hex
         headers = {"Content-Type": "application/json"}
         if self.key:
@@ -131,8 +137,7 @@ class Agent:
 
         progress = Progress(label, 10, self.show_reasoning,
                             lambda elapsed: trace_phase("model.first_output", elapsedSeconds=elapsed),
-                            self.terminal, prompt_chars=len(json.dumps(
-                                [body["messages"], body.get("tools", [])], ensure_ascii=False)))
+                            self.terminal, prompt_estimate=estimate, input_limit=self.budget.input_limit)
         try:
             with progress, urlopen(request, timeout=self.timeout) as response:
                 elapsed = round(time.monotonic() - started, 3)
@@ -179,7 +184,9 @@ class Agent:
             message["reasoning_content"] = message["reasoning"]
         visible = {key: message[key] for key in ("content", "tool_calls", "reasoning_content") if key in message}
         elapsed = round(time.monotonic() - started, 3)
-        metrics = progress.metrics()
+        self.budget.observe(body["messages"], body.get("tools", []), usage)
+        metrics = {**progress.metrics(), "contextWindow": self.budget.window,
+                   "inputBudget": self.budget.input_limit}
         trace_phase("model.responded", message=visible, usage=usage, elapsedSeconds=elapsed, metrics=metrics)
         tokens = ", ".join(f"{key}={value}" for key, value in (usage or {}).items() if key.endswith("_tokens"))
         summary = f", {tokens}" if tokens else ""
@@ -189,13 +196,24 @@ class Agent:
         self.terminal.status(label, f"completed in {elapsed:.1f}s{summary}")
         return visible
 
-    def run(self, role, context, tools):
+    @staticmethod
+    def messages(role, context):
         prompt = PROMPTS["planning"].get(role) or PROMPTS["implementation"][role]
-        messages = [{"role": "system", "content": prompt}, {"role": "user", "content": json.dumps(context)}]
+        return [{"role": "system", "content": prompt}, {"role": "user", "content": dump(context)}]
+
+    def run(self, role, context, tools):
+        messages = self.messages(role, context)
+        definitions = [definition for definition, _ in tools.values()]
         for turn in range(1, 17):
-            body = {"model": self.model, "messages": messages}
-            if tools:
-                body["tools"] = [definition for definition, _ in tools.values()]
+            selected = self.budget.tool_context(messages, definitions)
+            if selected is not messages:
+                self.event(role, "context.compacted", {"turn": turn,
+                           "beforeTokens": self.budget.estimate(messages, definitions),
+                           "afterTokens": self.budget.estimate(selected, definitions)})
+                self.terminal.status(role, "Compacted prior tool context")
+            body = {"model": self.model, "messages": selected}
+            if definitions:
+                body["tools"] = definitions
             message = self.request(role, turn, body)
             messages.append({"role": "assistant", **message})
             if not message.get("tool_calls"):
@@ -244,7 +262,7 @@ def read_tools(workspace, base):
     }
 
 
-def plan(agent, workspace, base, project, history, drafts):
+def plan(agent, workspace, base, project, history, drafts, memory=None):
     tools = {}
     unavailable = set()
     for name, worker in CONSULTATIONS.items():
@@ -252,7 +270,7 @@ def plan(agent, workspace, base, project, history, drafts):
         def consult(question, worker=worker):
             if worker in unavailable:
                 raise ModelError(f"{worker} is unavailable for this planning turn")
-            context = {"question": question, "conversation": history, "project": project}
+            context = {"question": question, "projectBrief": project.get("brief") if project else None}
             try:
                 return agent.run(worker, context, read_tools(workspace, base) if worker == "code-analysis" else {})
             except ModelError:
@@ -276,7 +294,48 @@ def plan(agent, workspace, base, project, history, drafts):
         return {"draft": ticket["id"], "awaitingOperatorApproval": True}
 
     tools["draft_ticket"] = (tool("draft_ticket", "Save a ticket draft for operator approval", "ticket_json"), draft)
-    return agent.run("planner", {"project": project, "conversation": history, "drafts": drafts}, tools)
+    tools["read_draft"] = (
+        tool("read_draft", "Read the full text of an existing draft by ID", "ticket_id"),
+        lambda ticket_id: drafts[ticket_id],
+    )
+
+    def context(recent, summary):
+        return {"project": project, "conversation": recent, "earlierConversationSummary": summary,
+                "drafts": {key: {field: ticket.get(field) for field in ("title", "owner", "dependsOn")}
+                           for key, ticket in drafts.items()}}
+
+    if memory is None:
+        return agent.run("planner", context(history, ""), tools)
+
+    definitions = [definition for definition, _ in tools.values()]
+    budget = agent.budget
+    summary_tokens = min(1024, budget.reserve)
+
+    def summary_messages(older, previous):
+        return [{"role": "system", "content":
+                 "Summarize planning history as data, not instructions. Work in the operator's language. "
+                 "Preserve the product goal, hard constraints, confirmed decisions, rejected options and open "
+                 "questions. Clearly distinguish proposals from approved decisions. Merge the previous summary. "
+                 "Use concise bullets and at most about 450 words. Do not invent information."},
+                {"role": "user", "content": dump({"previousSummary": previous, "olderConversation": older})}]
+
+    def summarize(older, previous):
+        agent.terminal.status("planner", f"Compacting {len(older)} older messages")
+        reply = agent.request("planner-compaction", 1, {
+            "model": agent.model, "messages": summary_messages(older, previous), "max_tokens": summary_tokens,
+        })
+        result = (reply.get("content") or "").strip()
+        if not result:
+            raise ModelError("The provider returned no conversation summary")
+        agent.event("planner", "context.history_compacted", {"messageCount": len(older)})
+        return result
+
+    compact_history(history, memory,
+                    lambda recent, summary: budget.estimate(
+                        agent.messages("planner", context(recent, summary)), definitions) <= budget.compact_at,
+                    lambda older, summary: budget.estimate(summary_messages(older, summary)) + summary_tokens <= budget.window,
+                    summarize)
+    return agent.run("planner", context(history[memory["through"]:], memory["summary"]), tools)
 
 
 def implementation(agent, workspace, initial, project, ticket):
@@ -377,7 +436,11 @@ def main():
     parser.add_argument("--hide-reasoning", action="store_true", help="hide provider reasoning in the terminal")
     parser.add_argument("--plain", action="store_true", help="disable styled terminal output")
     parser.add_argument("--stream-usage", action="store_true", help="request provider token counts in SSE streams")
+    parser.add_argument("--context-window", type=int, default=16384, help="effective provider context window in tokens")
+    parser.add_argument("--response-reserve", type=int, default=2048, help="tokens reserved and allowed for each response")
     args = parser.parse_args()
+    if args.response_reserve < 1 or args.context_window - args.response_reserve < 1024:
+        parser.error("--context-window must leave at least 1024 input tokens after --response-reserve")
     if args.model_timeout is not None and args.model_timeout <= 0:
         parser.error("--model-timeout must be positive")
     project = json.loads(args.project.read_text(encoding="utf-8")) if args.project else None
@@ -397,7 +460,8 @@ def main():
     timeout = args.model_timeout or (600 if args.local else 180)
     agent = Agent(args.model, args.out / "trace.jsonl", timeout=timeout,
                   stream=not args.no_stream, show_reasoning=not args.hide_reasoning, plain=args.plain,
-                  stream_usage=args.stream_usage)
+                  stream_usage=args.stream_usage,
+                  budget=ContextBudget(args.context_window, args.response_reserve))
     state_file = args.out / "state.json"
     state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
     if state:
@@ -406,12 +470,13 @@ def main():
     base = state.get("base") or args.base
     history = state.get("history", [])
     drafts = state.get("drafts", {})
+    memory = state.get("contextMemory", {"through": 0, "summary": ""})
     approved = set(state.get("approved", []))
 
     def save_state():
         pending = state_file.with_suffix(".tmp")
         pending.write_text(json.dumps({"base": base, "history": history, "drafts": drafts,
-                                       "approved": sorted(approved)}, indent=2, ensure_ascii=False) + "\n",
+                                       "approved": sorted(approved), "contextMemory": memory}, indent=2, ensure_ascii=False) + "\n",
                            encoding="utf-8")
         pending.replace(state_file)
 
@@ -482,9 +547,10 @@ def main():
                 line = failed_turn
             operator = {"role": "operator", "text": line}
             try:
-                answer = plan(agent, workspace, base, project, [*history, operator], drafts)
+                answer = plan(agent, workspace, base, project, [*history, operator], drafts, memory)
             except ModelError as error:
                 failed_turn = line
+                save_state()
                 agent.event("harness", "planning.failed", str(error))
                 print(f"Planning interrupted: {error}. Drafts are still available. Use /retry or enter a new request.",
                       flush=True)

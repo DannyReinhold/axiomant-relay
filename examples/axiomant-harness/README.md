@@ -79,8 +79,7 @@ output, terminals without rendering support and `--plain` use text output.
 
 During each model request, the interactive view pins a status row below the
 stream. It shows the active role, elapsed time, input context size, time
-to first output and a live rate for streamed text. A tilde marks estimates
-based on four characters per token. This can differ considerably for code,
+to first output and a live rate for streamed text. A tilde marks estimates. The live text rate uses four characters per token. This can differ considerably for code,
 JSON and different tokenizers. The context value includes message history
 and tool definitions. Actual prompt tokens replace the estimate when reported.
 
@@ -91,6 +90,30 @@ to completion. This includes transport delays and differs from server-side
 generation timing. The live text estimate covers streamed reasoning and
 answer text. Counts, elapsed time and observed rates are available in the
 trace when reported or calculable.
+
+
+### Context management
+
+Set `--context-window` to the effective context size configured at the model
+server. The harness defaults to 16,384 tokens, with 2,048 reserved and allowed
+for each response. Adjust the reservation with `--response-reserve`. For
+example, use `--context-window 32768 --response-reserve 4096` if the server
+actually accepts a 32k context. The harness does not infer a provider limit
+from the model name. Usage reports consumed tokens, not the available window.
+
+The status row shows remaining input capacity after reserving the response.
+Before sending, the harness estimates the prompt from UTF-8 bytes and adjusts
+its estimate upward when provider counts indicate higher token use. When
+actual prompt usage is available it replaces the estimate in the row.
+
+At 80% of the input budget, the planner incrementally summarizes older
+conversation while keeping recent messages verbatim. The summary and the full
+conversation are saved with the session. Specialist calls receive a focused
+question and optional project brief. Drafts are indexed in the planner prompt
+and available in full through `read_draft`. If a tool loop runs out of budget,
+Relay removes older exchanges as a unit or shortens large tool results while
+retaining their complete trace. A request that still exceeds the estimated
+hard budget reports an error instead of silently dropping the user's task.
 
 
 ### Observe a local model
