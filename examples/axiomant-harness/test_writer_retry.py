@@ -104,3 +104,38 @@ class WriterRetryTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "used all 2 model calls"):
                     agent.run("coder", {}, tools)
             self.assertEqual(request.call_count, 2)
+
+    def test_progress_callback_can_extend_coder_once_without_replaying_patches(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"RELAY_MODEL_ENDPOINT": "http://127.0.0.1:1"}
+        ), contextlib.redirect_stdout(io.StringIO()):
+            agent = Agent("fixture", Path(directory) / "trace.jsonl", plain=True, model_call_budget=2)
+            patches = []
+            checkpoints = []
+            tools = {"apply_patch": (tool("apply_patch", "Write patch", "patch"),
+                                     lambda patch: patches.append(patch) or "applied")}
+
+            def decide(recent, extra):
+                checkpoints.append((recent, extra))
+                self.assertEqual(patches, ["one", "two"])
+                self.assertEqual(recent[-1]["toolResults"][0]["tool"], "apply_patch")
+                self.assertEqual(extra, 2)
+                return None
+
+            responses = [patch_call("1", "one"), patch_call("2", "two"), {"content": "done"}]
+            with patch.object(agent, "request", side_effect=responses):
+                self.assertEqual(agent.run("coder", {}, tools, on_call_limit=decide), "done")
+            self.assertEqual(len(checkpoints), 1)
+            self.assertEqual(patches, ["one", "two"])
+
+    def test_progress_escalation_stops_before_requesting_extra_call(self):
+        from harness import CoderProgressEscalation
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"RELAY_MODEL_ENDPOINT": "http://127.0.0.1:1"}
+        ), contextlib.redirect_stdout(io.StringIO()):
+            agent = Agent("fixture", Path(directory) / "trace.jsonl", plain=True, model_call_budget=1)
+            tools = {"apply_patch": (tool("apply_patch", "Write patch", "patch"), lambda patch: "applied")}
+            with patch.object(agent, "request", return_value=patch_call("1", "one")) as request:
+                with self.assertRaisesRegex(CoderProgressEscalation, "repeated same failure"):
+                    agent.run("coder", {}, tools, on_call_limit=lambda *_: "repeated same failure")
+            self.assertEqual(request.call_count, 1)

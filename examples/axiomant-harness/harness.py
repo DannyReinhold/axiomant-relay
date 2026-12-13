@@ -92,6 +92,10 @@ class PlannerEscalation(ValueError):
     """The workflow needs a revised ticket before it can continue."""
 
 
+class CoderProgressEscalation(ModelError):
+    """The Coder ran out of calls and should stop for planner review."""
+
+
 class Workspace:
     def __init__(self, path, image, verification):
         self.path = path
@@ -365,14 +369,24 @@ class Agent:
         prompt = PROMPTS["planning"].get(role) or PROMPTS["implementation"][role]
         return [{"role": "system", "content": prompt}, {"role": "user", "content": dump(context)}]
 
-    def run(self, role, context, tools, *, stop_after=None):
+    def run(self, role, context, tools, *, stop_after=None, on_call_limit=None):
         messages = self.messages(role, context)
         definitions = [definition for definition, _ in tools.values()]
         short_patch_retries = 0
         recovering_writer = False
         recovery_tool = "append_test" if role == "test-engineer" and "append_test" in tools else "apply_patch"
         call_limit = self.model_call_budget or (24 if role in WRITER_ROLES else 16)
-        for turn in range(1, call_limit + 1):
+        extra_calls = min(6, call_limit) if on_call_limit else 0
+        recent_calls = []
+        for turn in range(1, call_limit + extra_calls + 1):
+            if turn == call_limit + 1:
+                reason = on_call_limit(recent_calls, extra_calls)
+                if reason:
+                    raise CoderProgressEscalation(reason)
+                self.terminal.status("Coder", f"Progress review approved {extra_calls} additional calls.")
+            observation = {"turn": turn, "toolResults": []}
+            if on_call_limit:
+                recent_calls = [*recent_calls[-4:], observation]
             active_tools = {recovery_tool: tools[recovery_tool]} if recovering_writer else tools
             active_definitions = [tools[recovery_tool][0]] if recovering_writer else definitions
             selected = self.budget.tool_context(messages, active_definitions)
@@ -391,8 +405,14 @@ class Agent:
             try:
                 message = self.request(role, turn, body)
             except ModelOutputLimit:
+                observation["truncated"] = True
+                if on_call_limit and turn == call_limit:
+                    recovering_writer = False
+                    continue
+                if on_call_limit and turn == call_limit + extra_calls:
+                    raise CoderProgressEscalation("Coder hit the output limit on the last extension call.")
                 if (recovering_writer or short_patch_retries >= 3 or role not in WRITER_ROLES
-                        or "apply_patch" not in tools or turn == call_limit):
+                        or "apply_patch" not in tools or turn == call_limit + extra_calls):
                     raise
                 short_patch_retries += 1
                 recovering_writer = True
@@ -457,9 +477,16 @@ class Agent:
                 self.event(role, "tool.result", {"name": name, "toolCallId": tool_id, "result": output,
                                                  "elapsedSeconds": duration, "failed": failed})
                 self.terminal.tool_finished(label, display_name, output, duration, failed)
+                if on_call_limit:
+                    result = dump(output)
+                    excerpt = result if len(result) <= 480 else result[:260] + " ... " + result[-200:]
+                    observation["toolResults"].append({"tool": name, "failed": failed, "result": excerpt})
+                    observation["toolResults"] = observation["toolResults"][-5:]
                 if name == stop_after and not failed:
                     return ""
                 messages.append({"role": "tool", "tool_call_id": tool_id, "content": json.dumps(output)})
+        if on_call_limit:
+            raise CoderProgressEscalation(f"Coder used all {call_limit + extra_calls} calls including its progress extension.")
         raise ModelError(f"{role} used all {call_limit} model calls without finishing. "
                          "Use --model-call-budget to allow more calls for a role.")
 
@@ -665,7 +692,41 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                         "feedback": gate_context(feedback, tools) if isinstance(feedback, dict) else feedback}
         if approved_tests is not None:
             role_context["approvedTests"] = approved_tests
-        report = agent.run(role, role_context, tools, stop_after="submit_work")
+        def assess_progress(recent_calls, extra_calls):
+            workspace.gate(base, allowed, forbidden)
+            verdict = {}
+
+            def submit(decision, findings):
+                if decision not in ("continue", "escalate"):
+                    raise ValueError("Choose continue or escalate")
+                if not isinstance(findings, str) or not findings.strip() or len(findings) > 800:
+                    raise ValueError("Give brief evidence for the decision, at most 800 characters")
+                verdict.update(decision=decision, findings=findings.strip())
+                return "Progress verdict recorded"
+
+            review_tools = read_tools(workspace, base)
+            review_tools["submit_progress_verdict"] = (
+                tool("submit_progress_verdict", "Decide continue or escalate based on observed progress",
+                     "decision", "findings"), submit,
+            )
+            review_context = {"ticket": ticket, "allowedPaths": allowed, "changedPaths": workspace.changes(base),
+                              "recentCalls": recent_calls, "feedback": role_context["feedback"],
+                              "additionalCalls": extra_calls}
+            agent.terminal.status("Progress review", "Checking whether the Coder is still making progress.")
+            try:
+                agent.run("progress-reviewer", review_context, review_tools, stop_after="submit_progress_verdict")
+            except ModelError as error:
+                return f"Progress review could not reach a decision: {error}"
+            if not verdict:
+                return "Progress review supplied no decision."
+            agent.event("progress-reviewer", "review.progress_verdict", verdict)
+            agent.terminal.status("Progress review", f"{verdict['decision']}: {verdict['findings']}")
+            return verdict["findings"] if verdict["decision"] == "escalate" else None
+
+        run_options = {"stop_after": "submit_work"}
+        if role == "coder":
+            run_options["on_call_limit"] = assess_progress
+        report = agent.run(role, role_context, tools, **run_options)
         report = handoff.get("summary", report)
         workspace.gate(base, allowed, forbidden)
         if not any(workspace.changes(base)):
@@ -786,8 +847,19 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             else:
                 repair_tests(stage, verdict["findings"], result)
         elif stage == "coder":
-            commit, report = write(stage, head, owner["implementation"], all_tests, state["feedback"],
-                                   state.get("approvedTests"))
+            try:
+                commit, report = write(stage, head, owner["implementation"], all_tests, state["feedback"],
+                                       state.get("approvedTests"))
+            except CoderProgressEscalation as error:
+                workspace.gate(state["testCommit"], owner["implementation"], all_tests)
+                if any(workspace.changes(head)):
+                    tree = workspace.git("write-tree").strip()
+                    snapshot = workspace.git("-c", "user.name=Relay Harness", "-c",
+                                             "user.email=harness@localhost", "-c", "commit.gpgSign=false",
+                                             "commit-tree", tree, "-p", head,
+                                             "-m", f"{ticket['id']}: unfinished Coder work").strip()
+                    state["head"] = snapshot
+                escalate("progress-reviewer", str(error))
             workspace.gate(state["testCommit"], owner["implementation"], all_tests)
             advance("coder-gate", head=commit, report=report, coderAttempts=state["coderAttempts"] + 1)
         elif stage == "coder-gate":

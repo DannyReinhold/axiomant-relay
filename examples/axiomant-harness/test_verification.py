@@ -59,7 +59,7 @@ class CoderGateTest(unittest.TestCase):
     def implementation(self, codes, *, test_verdict="approve", coder_verdict="approve", save_checkpoint=None):
         self.workspace.verify.side_effect = [{"exitCode": code, "log": f"log {code}"} for code in codes]
 
-        def run(role, context, tools, *, stop_after=None):
+        def run(role, context, tools, *, stop_after=None, on_call_limit=None):
             self.roles.append(role)
             if role in ("test-reviewer", "reviewer"):
                 self.assertEqual(set(tools), {"list_files", "read_file", "read_diff", "submit_verdict"})
@@ -144,3 +144,27 @@ class CoderGateTest(unittest.TestCase):
         self.workspace.verify.assert_not_called()
         self.assertEqual(saved[-1]["stage"], "complete")
         self.assertEqual(saved[-1]["coderAttempts"], 3)
+
+    def test_progress_reviewer_observes_without_executing_or_changing_code(self):
+        self.workspace.verify.side_effect = [{"exitCode": 1, "log": "red"}, {"exitCode": 0, "log": "green"}]
+        observed = [{"turn": 24, "toolResults": [{"tool": "apply_patch", "failed": False}]}]
+        roles = []
+
+        def run(role, context, tools, *, stop_after=None, on_call_limit=None):
+            roles.append(role)
+            if role == "coder":
+                self.assertIsNone(on_call_limit(observed, 6))
+            elif role == "progress-reviewer":
+                self.assertEqual(set(tools), {"list_files", "read_file", "read_diff", "submit_progress_verdict"})
+                self.assertEqual(context["recentCalls"], observed)
+                self.assertEqual(stop_after, "submit_progress_verdict")
+                tools["submit_progress_verdict"][1](decision="continue", findings="Recent patch applied successfully")
+            elif role in ("test-reviewer", "reviewer"):
+                tools["submit_verdict"][1](decision="approve", findings="OK")
+            return "finished"
+
+        self.agent.run.side_effect = run
+        self.assertEqual(implementation(self.agent, self.workspace, "base",
+                                        {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}},
+                                        {"id": "TICKET-1", "owner": "game"}), "commit")
+        self.assertEqual(roles, ["test-engineer", "test-reviewer", "coder", "progress-reviewer", "reviewer"])

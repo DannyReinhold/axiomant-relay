@@ -269,6 +269,16 @@ save the findings, commit and gate evidence for the Planner. Ask the Planner
 to revise the escalated ticket in chat. The unchanged ticket stays paused.
 
 
+When the Coder reaches its call budget, a read-only progress reviewer checks
+the current staged diff and up to five recent call summaries. It decides
+whether the Coder remains on track and records an observation. It does not
+propose a fix or issue the final verdict. Approval grants one extension of
+up to six calls in the same Coder context. If the review escalates, is
+unavailable, or the extension runs out, the harness preserves staged changes
+as an unfinished checkpoint for the Planner. Final acceptance still requires
+the regular gate and final review.
+
+
 ## Resume a chat session
 
 The output directory may be reused. Session state — conversation history,
