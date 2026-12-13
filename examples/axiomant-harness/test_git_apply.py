@@ -1,0 +1,36 @@
+from pathlib import Path
+import tempfile
+import unittest
+
+from harness import Workspace
+
+
+class GitApplyTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.workspace = Workspace(Path(directory.name), None, [])
+        self.workspace.git("init")
+        self.workspace.git("-c", "user.name=Test", "-c", "user.email=test@example.com",
+                           "commit", "--allow-empty", "-m", "Start")
+        self.base = self.workspace.git("rev-parse", "HEAD").strip()
+        self.path = "probe.txt"
+        (self.workspace.path / self.path).write_bytes(b"alpha\nbeta\n")
+        self.workspace.git("add", self.path)
+
+    def test_patch_without_final_newline_updates_a_staged_new_file(self):
+        patch = "--- a/probe.txt\n+++ b/probe.txt\n@@ -1,2 +1,3 @@\n alpha\n beta\n+marker"
+        self.workspace.apply(patch, self.base, [self.path], [])
+        self.assertEqual(self.workspace.git("show", ":probe.txt"), "alpha\nbeta\nmarker\n")
+
+    def test_git_diagnostic_is_visible_and_invalid_patch_leaves_index_intact(self):
+        patch = "--- a/probe.txt\n+++ b/probe.txt\n@@ -1,2 +1,3 @@\n stale context\n beta\n+marker\n"
+        with self.assertRaisesRegex(ValueError, "patch does not apply"):
+            self.workspace.apply(patch, self.base, [self.path], [])
+        self.assertEqual(self.workspace.git("show", ":probe.txt"), "alpha\nbeta\n")
+
+    def test_normalized_patch_still_requires_write_permission(self):
+        patch = "--- a/probe.txt\n+++ b/probe.txt\n@@ -1,2 +1,3 @@\n alpha\n beta\n+marker"
+        with self.assertRaisesRegex(ValueError, "Path gate denied"):
+            self.workspace.apply(patch, self.base, ["other.txt"], [])
+        self.assertEqual(self.workspace.git("show", ":probe.txt"), "alpha\nbeta\n")

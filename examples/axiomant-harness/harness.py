@@ -165,16 +165,32 @@ class Workspace:
         return self.git("diff", "--cached", "--no-renames", "--name-only", "-z", base).strip("\x00").split("\x00")
 
     def apply(self, patch, base, allowed, forbidden):
-        self.git("apply", "--index", "--check", "-", data=patch)
+        if not isinstance(patch, str) or not patch.strip():
+            raise ValueError("Provide a nonempty unified diff")
+        # A patch hunk must end with a newline. Send bytes so Windows does not
+        # translate the model's diff line endings when writing to Git's stdin.
+        patch_bytes = (patch if patch.endswith("\n") else patch + "\n").encode("utf-8")
+        self.git_apply(patch_bytes, check=True)
         # Inspect the actual staged paths. Restore the exact previous index and tree on denial.
         before = self.git("write-tree").strip()
-        self.git("apply", "--index", "-", data=patch)
+        self.git_apply(patch_bytes)
         try:
             self.gate(base, allowed, forbidden)
         except (ValueError, subprocess.SubprocessError):
             self.git("read-tree", "--reset", "-u", before)
             raise
         return "Patch applied and path gate passed"
+
+    def git_apply(self, patch, *, check=False):
+        args = ["git", "-C", str(self.path), "apply", "--index"]
+        if check:
+            args.append("--check")
+        result = subprocess.run([*args, "-"], input=patch, capture_output=True, timeout=30)
+        if result.returncode:
+            diagnostic = (result.stderr or result.stdout).decode("utf-8", errors="replace").strip()[-4000:]
+            stage = "Patch check failed" if check else "Patch application failed"
+            hint = " Read the current staged file with read_file before generating a replacement patch."
+            raise ValueError(f"{stage} (Git exit {result.returncode}): {diagnostic or 'no diagnostic from Git'}.{hint}")
 
     def gate(self, base, allowed, forbidden):
         for path in filter(None, self.changes(base)):
@@ -382,7 +398,7 @@ def read_tools(workspace, base):
 
     return {
         "list_files": (tool("list_files", "List tracked files"), lambda: workspace.git("ls-files")[:MAX_TEXT]),
-        "read_file": (tool("read_file", "Read a tracked file as text", "path"), read),
+        "read_file": (tool("read_file", "Read a file from the current Git index, including staged changes", "path"), read),
         "read_diff": (tool("read_diff", "Read the staged diff against the input commit"),
                       lambda: workspace.git("diff", "--cached", "--no-ext-diff", "--no-textconv", base)[:MAX_TEXT]),
     }
@@ -509,7 +525,7 @@ def implementation(agent, workspace, initial, project, ticket):
     def write(role, base, allowed, forbidden, feedback):
         tools = read_tools(workspace, initial)
         tools["apply_patch"] = (
-            tool("apply_patch", "Apply a unified Git patch subject to the role path policy", "patch"),
+            tool("apply_patch", "Apply a unified diff against current staged content; after a context mismatch, read_file before retrying", "patch"),
             lambda patch: workspace.apply(patch, base, allowed, forbidden),
         )
         tools["verify"] = (tool("verify", "Run the exact verification command from context.verification in the approved image"), verify)
