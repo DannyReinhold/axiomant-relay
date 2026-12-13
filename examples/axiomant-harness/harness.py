@@ -812,6 +812,20 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             raise ValueError(f"Unknown ticket checkpoint stage: {stage}")
 
 
+def current_repository(directory):
+    git = ["git", "-C", str(directory)]
+    try:
+        return Path(command([*git, "rev-parse", "--show-toplevel"]).strip())
+    except subprocess.CalledProcessError:
+        # A Git metadata directory or a broken checkout should not become a nested repository.
+        probe = subprocess.run([*git, "rev-parse", "--absolute-git-dir"], capture_output=True)
+        if probe.returncode == 0 or any((parent / ".git").exists() for parent in (directory, *directory.parents)):
+            raise
+        command([*git, "init", "--quiet"])
+        print(f"Initialized Git in {directory}", flush=True)
+        return directory
+
+
 def default_base(repository):
     git = ["git", "-C", str(repository)]
     try:
@@ -876,9 +890,9 @@ def main():
     repository = (args.repository or Path.cwd()).resolve(strict=True)
     if args.repository is None:
         try:
-            repository = Path(command(["git", "-C", str(repository), "rev-parse", "--show-toplevel"]).strip())
-        except subprocess.CalledProcessError:
-            parser.error("Start inside a Git working tree or supply --repository")
+            repository = current_repository(repository)
+        except subprocess.CalledProcessError as error:
+            parser.error(f"Cannot open or initialize Git in {repository}: {error.stderr.strip()}")
     if args.base and not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", args.base):
         parser.error("--base requires a full commit ID")
     if args.out is None:

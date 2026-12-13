@@ -32,7 +32,8 @@ python3 /path/to/axiomant-relay/examples/axiomant-harness/harness.py --model MOD
 The harness opens the default session in the Git metadata directory under
 `axiomant-harness/` (usually `.git/axiomant-harness/`). It resumes that session
 on the next launch. Supply a separate `--out` to keep multiple sessions for
-the same worktree. A newly initialized repository gets an empty base commit
+the same worktree. In a regular directory the harness initializes Git automatically. A newly
+initialized repository gets an empty base commit
 under a private harness ref; its checked-out branch and files are untouched.
 The model endpoint is configured via `RELAY_MODEL_ENDPOINT`.
 

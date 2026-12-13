@@ -3,7 +3,7 @@ import subprocess
 import tempfile
 import unittest
 
-from harness import Workspace, default_base
+from harness import Workspace, current_repository, default_base
 
 
 class GitApplyTest(unittest.TestCase):
@@ -62,3 +62,14 @@ class GitApplyTest(unittest.TestCase):
                 repo.git("rev-parse", "--verify", "HEAD")
             self.assertEqual(repo.git("ls-tree", "-r", base), "")
             self.assertEqual((path / "local.txt").read_text(encoding="utf-8"), "leave intact")
+
+    def test_current_directory_is_initialized_only_when_outside_a_repository(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve()
+            self.assertEqual(current_repository(path), path)
+            nested = path / "nested"
+            nested.mkdir()
+            self.assertEqual(current_repository(nested), path)
+            self.assertFalse((nested / ".git").exists())
+            with self.assertRaises(subprocess.CalledProcessError):
+                current_repository(path / ".git")
