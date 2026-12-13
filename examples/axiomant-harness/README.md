@@ -5,17 +5,39 @@ directly. The Relay Control Plane workflow DSL currently provides ordered
 model steps, while this harness also needs conversational planning, bounded
 review loops and repository tools. Separate runner integration remains open.
 
-Use Python 3, Git, Docker and an OpenAI-compatible Chat Completions endpoint
-with tool calling. Configure `RELAY_MODEL_ENDPOINT` with its complete URL
-and `RELAY_MODEL_KEY` if needed.
+## Start an open planning session
 
-Use a disposable local repository and a full base commit ID. Copy
-[project.json](project.json) and configure actual module and test directories.
-Use a trusted Docker image with JDK 25, Maven 3.9+ and an offline Maven
-repository at `/opt/maven-repository` populated from Maven Central for the
-target build. The harness executes Maven offline in a disposable container,
-without network and with a read-only mount of the snapshot. The build runs on
-a writable copy inside the container. Host credentials are not supplied.
+Use Python 3, Git and an OpenAI-compatible Chat Completions endpoint with tool
+calling. Set `RELAY_MODEL_ENDPOINT` to its complete URL and `RELAY_MODEL_KEY`
+if needed.
+
+```sh
+python3 examples/axiomant-harness/harness.py \
+  --repository /path/to/disposable.git --base FULL_COMMIT_ID \
+  --model MODEL_ID --out /tmp/axiomant-new-project
+```
+
+Describe the product in chat. Omitting `--project` starts with no predefined
+product or technology. The planner can consult specialists and save drafts
+with logical owner IDs. Use a fresh `--out` for a new product. Reusing an
+output directory restores its conversation and drafts.
+
+To execute drafts, restart with the same `--out`, an operator-supplied
+`--project` and a trusted Docker `--image`. A project file can omit `brief`
+and supply only an `owners` map and a `verificationCommand` argument array.
+Use the draft owner IDs as map keys and set their `implementation` and
+`tests` path lists. For example, a small web project might use
+`["index.html"]` for implementation, `["tests"]` for tests, and
+`["node", "--test", "tests/game.test.js"]` for verification, with Node in the
+image and that test file in the test plan. The command runs inside the existing
+offline container sandbox on a writable copy of the snapshot.
+
+## Run the Vernac lending desk example
+
+Passing [project.json](project.json) explicitly loads the example brief and its
+owners. Existing project files without `verificationCommand` continue to use
+the offline Maven verifier. Use the example's trusted Docker image with JDK 25,
+Maven, and the Vernac dependencies cached in `/opt/maven-repository`.
 
 Build the image from the repository root:
 
@@ -37,7 +59,7 @@ Talk to the Planner. Use `/drafts` to see structured drafts and `/approve ID`
 to start implementation. The Planner delegates repository questions to a
 read-only analyst and can call UX and Security. The analyst sees the current
 snapshot and can list and read tracked files and inspect diffs. The other
-planning roles receive the project brief and conversation. Include relevant
+planning roles receive the conversation and any configured project brief. Include relevant
 Vernac reference excerpts and architecture information in the project
 configuration for the prototype.
 

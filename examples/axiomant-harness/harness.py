@@ -21,6 +21,7 @@ from terminal import Terminal
 
 PROMPTS = json.loads(Path(__file__).with_name("workflows.json").read_text(encoding="utf-8"))
 MAX_TEXT = 24000
+LEGACY_VERIFICATION = ["mvn", "-o", "-B", "-Dmaven.repo.local=/opt/maven-repository", "verify"]
 CONSULTATIONS = {"consult_ux": "ux", "consult_security": "security", "inspect_code": "code-analysis"}
 
 
@@ -32,9 +33,10 @@ def command(args, *, data=None, timeout=30):
 
 
 class Workspace:
-    def __init__(self, path, image):
+    def __init__(self, path, image, verification):
         self.path = path
         self.image = image
+        self.verification = verification
 
     def git(self, *args, data=None):
         return command(["git", "-C", str(self.path), *args], data=data)
@@ -42,14 +44,15 @@ class Workspace:
     def verify(self):
         if not self.image:
             raise ValueError("Configure a trusted verification image with --image")
+        user = f"{os.getuid()}:{os.getgid()}" if hasattr(os, "getuid") else "65532:65532"
         args = [
             "docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges", "--user", f"{os.getuid()}:{os.getgid()}",
+            "--security-opt", "no-new-privileges", "--user", user,
             "--pids-limit", "256", "--memory", "4g", "--read-only", "--tmpfs", "/tmp:rw",
             "--env", "HOME=/tmp", "--mount", f"type=bind,src={self.path},dst=/work,readonly",
             "--workdir", "/tmp", "--entrypoint", "/bin/sh", self.image, "-ec",
-            "mkdir /tmp/project && cp -R /work/. /tmp/project/ && cd /tmp/project && "
-            "java -version && mvn -o -B -Dmaven.repo.local=/opt/maven-repository verify",
+            'mkdir /tmp/project && cp -R /work/. /tmp/project/ && cd /tmp/project && exec "$@"',
+            "relay-verify", *self.verification,
         ]
         run = subprocess.run(args, capture_output=True, timeout=180, encoding="utf-8", errors="replace")
         return {"exitCode": run.returncode, "log": (run.stdout + run.stderr)[-MAX_TEXT:]}
@@ -262,7 +265,10 @@ def plan(agent, workspace, base, project, history, drafts):
         ticket = json.loads(ticket_json)
         if not isinstance(ticket, dict) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", ticket.get("id", "")):
             raise ValueError("Provide a structured ticket with a stable ID")
-        if ticket.get("owner") not in project["owners"]:
+        owner = ticket.get("owner")
+        if not isinstance(owner, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", owner):
+            raise ValueError("Provide a stable owner identifier")
+        if project is not None and owner not in project["owners"]:
             raise ValueError("Choose an owner declared in the project configuration")
         if not ticket.get("specification") or not ticket.get("acceptance") or not ticket.get("title"):
             raise ValueError("Include title, specification and acceptance criteria")
@@ -360,9 +366,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", type=Path, required=True)
     parser.add_argument("--base", required=True, help="pinned Git commit")
-    parser.add_argument("--project", type=Path, required=True)
+    parser.add_argument("--project", type=Path, help="optional project brief and execution configuration")
     parser.add_argument("--model", required=True)
-    parser.add_argument("--image", help="trusted JDK 25 and Maven image with cached Vernac dependencies")
+    parser.add_argument("--image", help="trusted image containing the configured verification tools")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--ticket", type=Path, help="run one already approved ticket without chat")
     parser.add_argument("--local", action="store_true", help="use a 600-second model timeout for local inference")
@@ -374,7 +380,16 @@ def main():
     args = parser.parse_args()
     if args.model_timeout is not None and args.model_timeout <= 0:
         parser.error("--model-timeout must be positive")
-    project = json.loads(args.project.read_text(encoding="utf-8"))
+    project = json.loads(args.project.read_text(encoding="utf-8")) if args.project else None
+    if args.project and (not isinstance(project, dict) or not isinstance(project.get("owners"), dict)
+                         or not project["owners"]):
+        parser.error("--project requires an object with a nonempty owners map")
+    verification = project.get("verificationCommand", LEGACY_VERIFICATION) if project else []
+    if project and (not isinstance(verification, list) or not verification
+                    or any(not isinstance(arg, str) or not arg.strip() for arg in verification)):
+        parser.error("verificationCommand must be a nonempty list of nonblank arguments")
+    if args.ticket and not project:
+        parser.error("--ticket requires --project with execution settings")
     repository = args.repository.resolve(strict=True)
     if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", args.base):
         parser.error("--base requires a full commit ID")
@@ -403,11 +418,17 @@ def main():
     with tempfile.TemporaryDirectory(prefix="axiomant-harness-") as directory:
         path = Path(directory) / "workspace"
         command(["git", "clone", "--no-checkout", "--no-hardlinks", "--", str(repository), str(path)])
-        workspace = Workspace(path, args.image)
+        workspace = Workspace(path, args.image, verification)
         workspace.git("checkout", "--detach", base)
 
         def execute(ticket):
             nonlocal base
+            if project is None:
+                raise ValueError("Restart with --project and the same --out to approve drafts")
+            if not args.image:
+                raise ValueError("Configure a trusted verification image with --image")
+            if ticket.get("owner") not in project["owners"]:
+                raise ValueError("Ticket owner is missing from the project configuration")
             workspace.git("reset", "--hard", base)
             commit = implementation(agent, workspace, base, project, ticket)
             ref = f"refs/relay/harness/{uuid.uuid4().hex}"
@@ -424,6 +445,8 @@ def main():
             execute(json.loads(args.ticket.read_text(encoding="utf-8")))
             return
         print(f"Planner chat. Model socket timeout: {timeout}s. Trace: {agent.trace}", flush=True)
+        if project is None:
+            print("Open planning session. Describe what you want to build. Execution requires --project and --image.")
         print("/drafts lists drafts, /approve ID runs implementation, /retry retries a failed turn, /quit exits.")
         print("Session state (drafts, history, approved tickets, base commit) is saved to state.json; "
               "restart with the same --out to resume.")
