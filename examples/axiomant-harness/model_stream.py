@@ -1,9 +1,10 @@
 """Chat Completions streaming and terminal progress for the local harness."""
 
 import json
-import re
 import threading
 import time
+
+from terminal import Terminal
 
 
 class ModelError(RuntimeError):
@@ -73,33 +74,28 @@ def read_stream(response, progress):
 
 
 class Progress:
-    def __init__(self, label, interval, show_reasoning, on_first):
+    def __init__(self, label, interval, show_reasoning, on_first, terminal=None):
         self.label = label
         self.interval = interval
         self.show_reasoning = show_reasoning
         self.on_first = on_first
         self.started = self.last_activity = time.monotonic()
         self.phase = "waiting for response headers"
-        self.channel = None
+        self.terminal = terminal if terminal is not None else Terminal(plain=True)
         self.first = False
         self.lock = threading.Lock()
         self.stop = threading.Event()
 
     def __enter__(self):
-        print(f"[{self.label}] request sent", flush=True)
+        self.terminal.status(self.label, "request sent")
         self.thread = threading.Thread(target=self.heartbeat, daemon=True)
         self.thread.start()
         return self
 
-    def __exit__(self, *_):
+    def __exit__(self, error_type, *_):
         self.stop.set()
         self.thread.join()
-        self.end_line()
-
-    def end_line(self):
-        if self.channel is not None:
-            print(flush=True)
-            self.channel = None
+        self.terminal.finish(incomplete=error_type is not None)
 
     def activity(self, phase, *, output=False):
         with self.lock:
@@ -120,19 +116,17 @@ class Progress:
             self.record_first()
             if channel == "reasoning_content" and not self.show_reasoning:
                 return
-            if self.channel != channel:
-                self.end_line()
-                title = "thinking" if channel == "reasoning_content" else "response"
-                print(f"[{self.label}] {title}: ", end="", flush=True)
-                self.channel = channel
-            # Model output is data. Keep terminal escape and cursor controls inert.
-            clean = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", fragment)
-            print(clean, end="", flush=True)
+            self.terminal.delta(self.label, channel, fragment)
+
+    def status(self, message):
+        with self.lock:
+            self.terminal.status(self.label, message)
 
     def heartbeat(self):
         while not self.stop.wait(self.interval):
             with self.lock:
                 now = time.monotonic()
                 if now - self.last_activity >= self.interval:
-                    self.end_line()
-                    print(f"[{self.label}] {self.phase} ({now - self.started:.0f}s)", flush=True)
+                    if self.terminal.console is None:
+                        self.terminal.finish()
+                    self.terminal.status(self.label, f"{self.phase} ({now - self.started:.0f}s)")

@@ -41,6 +41,20 @@ planning roles receive the project brief and conversation. Include relevant
 Vernac reference excerpts and architecture information in the project
 configuration for the prototype.
 
+### Terminal display
+
+For a styled interactive view, install the optional Rich dependency with the
+same Python interpreter that runs the harness:
+
+```sh
+python -m pip install -r examples/axiomant-harness/requirements.txt
+```
+
+Responses render as live Markdown, with a separate subdued panel for
+provider-supplied thinking. Tool calls show compact argument and result previews,
+status and duration. Full tool payloads remain in `trace.jsonl`. Redirected
+output, terminals without rendering support and `--plain` use text output.
+
 ### Observe a local model
 
 Add `--local` to the harness command for a 600-second model socket timeout.

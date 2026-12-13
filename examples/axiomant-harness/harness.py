@@ -16,6 +16,7 @@ from urllib.request import Request, urlopen
 import uuid
 
 from model_stream import ModelError, Progress, read_stream
+from terminal import Terminal
 
 
 PROMPTS = json.loads(Path(__file__).with_name("workflows.json").read_text(encoding="utf-8"))
@@ -90,7 +91,7 @@ def tool(name, description, *parameters):
 
 
 class Agent:
-    def __init__(self, model, trace, *, timeout=180, stream=True, show_reasoning=True):
+    def __init__(self, model, trace, *, timeout=180, stream=True, show_reasoning=True, plain=False):
         self.model = model
         self.trace = trace
         self.endpoint = os.environ["RELAY_MODEL_ENDPOINT"]
@@ -98,6 +99,7 @@ class Agent:
         self.timeout = timeout
         self.stream = stream
         self.show_reasoning = show_reasoning
+        self.terminal = Terminal(plain=plain)
 
     def event(self, role, kind, value):
         with self.trace.open("a", encoding="utf-8") as log:
@@ -121,13 +123,14 @@ class Agent:
             self.event(role, kind, {"callId": call_id, **details})
 
         progress = Progress(label, 10, self.show_reasoning,
-                            lambda elapsed: trace_phase("model.first_output", elapsedSeconds=elapsed))
+                            lambda elapsed: trace_phase("model.first_output", elapsedSeconds=elapsed),
+                            self.terminal)
         try:
             with progress, urlopen(request, timeout=self.timeout) as response:
                 elapsed = round(time.monotonic() - started, 3)
                 trace_phase("model.headers", elapsedSeconds=elapsed, status=response.status)
                 progress.activity("response headers received; waiting for model output")
-                print(f"[{label}] response headers after {elapsed:.1f}s", flush=True)
+                progress.status(f"response headers after {elapsed:.1f}s")
                 if response.headers.get_content_type() == "text/event-stream":
                     message, usage = read_stream(response, progress)
                 else:
@@ -169,7 +172,7 @@ class Agent:
         trace_phase("model.responded", message=visible, usage=usage, elapsedSeconds=elapsed)
         tokens = ", ".join(f"{key}={value}" for key, value in (usage or {}).items() if key.endswith("_tokens"))
         summary = f", {tokens}" if tokens else ""
-        print(f"[{label}] completed in {elapsed:.1f}s{summary}", flush=True)
+        self.terminal.status(label, f"completed in {elapsed:.1f}s{summary}")
         return visible
 
     def run(self, role, context, tools):
@@ -187,21 +190,28 @@ class Agent:
                 name = call["function"]["name"]
                 tool_id = call["id"]
                 self.event(role, "tool.proposed", call)
-                if name in tools:
-                    print(f"[{role} #{turn}] calling {name}", flush=True)
+                display_name = name if name in tools else "unknown tool"
+                label = f"{role} #{turn}"
+                raw_arguments = call["function"]["arguments"]
+                arguments = raw_arguments
                 tool_started = time.monotonic()
                 failed = False
                 try:
-                    output = tools[name][1](**json.loads(call["function"]["arguments"]))
+                    arguments = json.loads(raw_arguments)
+                except (TypeError, ValueError):
+                    pass
+                self.terminal.tool_started(label, display_name, arguments)
+                try:
+                    if not isinstance(arguments, dict):
+                        raise ValueError("Expected tool arguments as a JSON object")
+                    output = tools[name][1](**arguments)
                 except (KeyError, TypeError, ValueError, OSError, ModelError, subprocess.SubprocessError) as error:
                     output = {"error": str(error)}
                     failed = True
                 duration = round(time.monotonic() - tool_started, 3)
                 self.event(role, "tool.result", {"name": name, "toolCallId": tool_id, "result": output,
                                                  "elapsedSeconds": duration, "failed": failed})
-                status = "failed" if failed else "completed"
-                display_name = name if name in tools else "unknown tool"
-                print(f"[{role} #{turn}] {display_name} {status} in {duration:.1f}s", flush=True)
+                self.terminal.tool_finished(label, display_name, output, duration, failed)
                 messages.append({"role": "tool", "tool_call_id": tool_id, "content": json.dumps(output)})
         raise ModelError(f"{role} exhausted its model call budget")
 
@@ -350,6 +360,7 @@ def main():
     parser.add_argument("--model-timeout", type=int, help="override the model socket timeout in seconds")
     parser.add_argument("--no-stream", action="store_true", help="use JSON responses with endpoints without SSE support")
     parser.add_argument("--hide-reasoning", action="store_true", help="hide provider reasoning in the terminal")
+    parser.add_argument("--plain", action="store_true", help="disable styled terminal output")
     args = parser.parse_args()
     if args.model_timeout is not None and args.model_timeout <= 0:
         parser.error("--model-timeout must be positive")
@@ -360,7 +371,7 @@ def main():
     args.out.mkdir(parents=True)
     timeout = args.model_timeout or (600 if args.local else 180)
     agent = Agent(args.model, args.out / "trace.jsonl", timeout=timeout,
-                  stream=not args.no_stream, show_reasoning=not args.hide_reasoning)
+                  stream=not args.no_stream, show_reasoning=not args.hide_reasoning, plain=args.plain)
     base = args.base
     history = []
     drafts = {}
