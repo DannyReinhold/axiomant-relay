@@ -63,13 +63,13 @@ def ticket_status(ticket, approved):
     return "draft"
 
 
-def print_tickets(drafts, approved, terminal):
+def print_tickets(drafts, approved, terminal, escalations=()):
     if not drafts:
         terminal.status("Tickets", "No tickets saved.")
         return
     rows = []
     for key, ticket in drafts.items():
-        state = ticket_status(ticket, approved)
+        state = "escalated" if key in escalations else ticket_status(ticket, approved)
         blocked_by = sorted(set(ticket.get("dependsOn") or []) - approved) if state == "blocked" else []
         rows.append((key, state, str(ticket.get("owner", "-")), str(ticket.get("title", "-")),
                      ", ".join(blocked_by)))
@@ -85,6 +85,10 @@ def command(args, *, data=None, timeout=30):
 
 class VerificationEnvironmentError(RuntimeError):
     """The verifier could not run in the approved environment."""
+
+
+class PlannerEscalation(ValueError):
+    """The workflow needs a revised ticket before it can continue."""
 
 
 class Workspace:
@@ -408,7 +412,7 @@ def read_tools(workspace, base):
     }
 
 
-def plan(agent, workspace, base, project, history, drafts, memory=None):
+def plan(agent, workspace, base, project, history, drafts, memory=None, *, escalations=None):
     tools = {}
     unavailable = set()
     for name, worker in CONSULTATIONS.items():
@@ -445,8 +449,14 @@ def plan(agent, workspace, base, project, history, drafts, memory=None):
         lambda ticket_id: drafts[ticket_id],
     )
 
+    if escalations:
+        tools["read_escalation"] = (
+            tool("read_escalation", "Read the recorded review findings and gate evidence for a blocked ticket", "ticket_id"),
+            lambda ticket_id: escalations[ticket_id],
+        )
+
     def context(recent, summary):
-        return {"project": project, "conversation": recent, "earlierConversationSummary": summary,
+        return {"project": project, "conversation": recent, "earlierConversationSummary": summary, "escalatedTickets": list(escalations or {}),
                 "drafts": {key: {field: ticket.get(field) for field in ("title", "owner", "dependsOn")}
                            for key, ticket in drafts.items()}}
 
@@ -541,6 +551,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
     agent.event("verification", "preflight.completed", {**verification, **preflight})
     agent.terminal.status("Verification", f"{verification['image']} | preflight {preflight['status']}")
     context = {"ticket": ticket, "project": project.get("brief", ""), "moduleKnowledge": owner.get("knowledge", ""),
+               "architecture": project.get("architecture"), "codingRules": project.get("codingRules"),
                "verification": {**verification, "preflight": preflight["status"]}}
 
     def verify():
@@ -566,45 +577,43 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                       "-c", "core.hooksPath=/dev/null", "commit", "-m", f"{ticket['id']}: {role}")
         return workspace.git("rev-parse", "HEAD").strip(), report
 
-    def review(role, preceding, verified=None):
+    def review(role, preceding, verified):
         verdict = {}
-        latest_verification = verified
+        valid = {"approve", "changes", "escalate"}
+        if role == "reviewer":
+            valid.add("tests")
 
         def submit(decision, findings):
-            valid = {"approve", "changes"}
-            if role == "reviewer":
-                valid.add("tests")
             if decision not in valid:
                 raise ValueError(f"Choose one of {sorted(valid)}")
+            if not isinstance(findings, str) or not findings.strip():
+                raise ValueError("Provide concrete findings supporting the decision")
             verdict.update(decision=decision, findings=findings)
             return "Verdict recorded"
 
-        def verify_review():
-            nonlocal latest_verification
-            latest_verification = verify()
-            return latest_verification
-
         tools = read_tools(workspace, initial)
-        tools["verify"] = (tool("verify", "Run the approved verification command on a disposable copy"), verify_review)
-        tools["submit_verdict"] = (tool("submit_verdict", "Record your decision and concrete findings", "decision", "findings"), submit)
-        review_context = {**context, "preceding": preceding}
-        if verified is not None:
-            review_context["verificationGate"] = verified
-        agent.run(role, review_context, tools)
-        if verified is not None and latest_verification["exitCode"] != 0:
-            return verdict, latest_verification
+        choices = ", ".join(sorted(valid))
+        tools["submit_verdict"] = (tool("submit_verdict", f"Record one decision ({choices}) and concrete findings",
+                                        "decision", "findings"), submit)
+        agent.run(role, {**context, "preceding": preceding, "verificationGate": verified},
+                  tools, stop_after="submit_verdict")
         if not verdict:
             raise ValueError(f"{role} supplied no verdict")
+        agent.event(role, "review.verdict", verdict)
         print(f"{role}: {verdict['decision']} — {verdict['findings']}")
-        return verdict, latest_verification
+        return verdict
 
-    def run_gate(stage, commit, attempt=None):
+    def run_gate(stage, commit, attempt=None, *, expect_red=False):
         agent.terminal.status("Verification gate", f"Running approved checks after {stage}")
         result = verify()
-        passed = result["exitCode"] == 0
+        red = result["exitCode"] != 0
+        passed = red == expect_red
+        message = ("Expected red result" if red else "Tests passed before implementation; expected red") if expect_red else (
+            f"Failed (exit {result['exitCode']})" if red else "Passed")
         agent.event("verification", "build.completed",
-                    {**result, "stage": stage, "commit": commit, "attempt": attempt})
-        agent.terminal.status("Verification gate", "Passed" if passed else f"Failed (exit {result['exitCode']})",
+                    {**result, "stage": stage, "commit": commit, "attempt": attempt,
+                     "expected": "red" if expect_red else "green", "passed": passed})
+        agent.terminal.status("Verification gate", message,
                               style="green" if passed else "yellow")
         return result
 
@@ -623,9 +632,21 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         if save_checkpoint:
             save_checkpoint(state.copy())
 
+    def escalate(source, findings, result=None):
+        escalation = {"source": source, "findings": findings, "verificationGate": result}
+        advance("planner-escalation", escalation=escalation)
+        agent.event("harness", "workflow.escalated", {"ticket": ticket["id"], "commit": state["head"], **escalation})
+        raise PlannerEscalation(findings)
+
+    def repair_tests(source, feedback, result):
+        if state["testAttempts"] >= 3:
+            escalate(source, "Test repair budget exhausted. " +
+                     (feedback if isinstance(feedback, str) else "See the failed gate result."), result)
+        advance("test-engineer", feedback=feedback)
+
     def repair_coder(result):
         if state["coderAttempts"] >= 3:
-            raise ValueError("Verification gate still failing after three Coder attempts. See the trace.")
+            escalate("coder-gate", "Verification gate still failing after three Coder attempts.", result)
         agent.terminal.status("Coder", f"Retrying failed checks ({3 - state['coderAttempts']} repair attempts left)")
         advance("coder", feedback={"source": "verificationGate", **result})
 
@@ -634,6 +655,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         head = state["head"]
         if stage == "complete":
             return head
+        if stage == "planner-escalation":
+            raise PlannerEscalation(state["escalation"]["findings"])
         if stage == "bootstrap":
             commit, _ = write("bootstrap", head, owner["implementation"], (), state["feedback"])
             advance("bootstrap-gate", head=commit)
@@ -643,15 +666,22 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             advance("complete")
         elif stage == "test-engineer":
             commit, report = write(stage, head, owner["tests"], (), state["feedback"])
-            advance("test-reviewer", head=commit, report=report, testAttempts=state["testAttempts"] + 1)
+            advance("test-gate", head=commit, report=report, testAttempts=state["testAttempts"] + 1)
+        elif stage == "test-gate" or (stage == "test-reviewer" and "redGate" not in state):
+            result = run_gate("test-engineer", head, state["testAttempts"], expect_red=True)
+            if result["exitCode"] != 0:
+                advance("test-reviewer", redGate=result)
+            else:
+                repair_tests("test-gate", {"source": "verificationGate", "expected": "red", **result}, result)
         elif stage == "test-reviewer":
-            verdict, _ = review(stage, state["report"])
+            result = state["redGate"]
+            verdict = review(stage, state["report"], result)
             if verdict["decision"] == "approve":
                 advance("coder", testCommit=head, feedback="")
-            elif state["testAttempts"] >= 3:
-                raise ValueError("Test review budget exhausted")
+            elif verdict["decision"] == "escalate":
+                escalate(stage, verdict["findings"], result)
             else:
-                advance("test-engineer", feedback=verdict["findings"])
+                repair_tests(stage, verdict["findings"], result)
         elif stage == "coder":
             commit, report = write(stage, head, owner["implementation"], all_tests, state["feedback"])
             workspace.gate(state["testCommit"], owner["implementation"], all_tests)
@@ -663,16 +693,17 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             else:
                 repair_coder(result)
         elif stage == "reviewer":
-            verdict, result = review(stage, state["report"], state["gate"])
-            if result["exitCode"] != 0:
-                repair_coder(result)
-            elif verdict["decision"] == "approve":
+            result = state["gate"]
+            verdict = review(stage, state["report"], result)
+            if verdict["decision"] == "approve":
                 advance("complete")
+            elif verdict["decision"] == "escalate":
+                escalate(stage, verdict["findings"], result)
             elif state["coderAttempts"] >= 3:
-                raise ValueError("Implementation review budget exhausted after three Coder attempts.")
+                escalate(stage, "Implementation repair budget exhausted. " + verdict["findings"], result)
             elif verdict["decision"] == "tests":
                 if state["testAttempts"] >= 3:
-                    raise ValueError("Test review budget exhausted")
+                    escalate(stage, "Test repair budget exhausted. " + verdict["findings"], result)
                 workspace.git("reset", "--hard", state["testCommit"])
                 advance("test-engineer", head=state["testCommit"], feedback=verdict["findings"])
             else:
@@ -739,6 +770,12 @@ def main():
     execution_plans = state.get("executionPlans", {})
     workflow_checkpoints = state.get("workflowCheckpoints", {})
 
+    def pending_escalations():
+        return {key: {**entry["workflow"]["escalation"], "commit": entry["workflow"]["head"]}
+                for key, entry in workflow_checkpoints.items()
+                if entry["workflow"]["stage"] == "planner-escalation"
+                and drafts.get(key) == entry["identity"]["ticket"]}
+
     def save_state():
         pending = state_file.with_suffix(".tmp")
         pending.write_text(json.dumps({"base": base, "history": history, "drafts": drafts,
@@ -782,6 +819,8 @@ def main():
 
         def execute(ticket):
             nonlocal base
+            if ticket["id"] in pending_escalations():
+                raise PlannerEscalation(pending_escalations()[ticket["id"]]["findings"])
             current_project = project
             current_workspace = workspace
             if project is None:
@@ -893,19 +932,21 @@ def main():
                 if action == "/help":
                     agent.terminal.sections("Chat commands", CHAT_HELP)
                 elif action == "/tickets":
-                    print_tickets(drafts, approved, agent.terminal)
+                    print_tickets(drafts, approved, agent.terminal, pending_escalations())
                 elif action == "/drafts":
                     agent.terminal.json_document("Stored drafts", drafts)
                 elif action == "/status":
+                    escalations = pending_escalations()
                     blocked = sum(ticket_status(ticket, approved) == "blocked" for ticket in drafts.values())
-                    ready = sum(ticket_status(ticket, approved) == "draft" for ticket in drafts.values())
+                    ready = sum(ticket_status(ticket, approved) == "draft" and key not in escalations
+                                for key, ticket in drafts.items())
                     mode = "Interactive approval" if project is None else (
                         "Configured execution" if args.image else "Planning only")
                     agent.terminal.sections("Session status", [
                         ("Execution", [("Mode", mode), ("Project", args.project or "Open project"),
                                        ("Base commit", base)]),
                         ("Tickets", [("Ready drafts", ready), ("Blocked", blocked),
-                                     ("Implemented", len(approved)),
+                                     ("Implemented", len(approved)), ("Planner escalations", len(escalations)),
                                      ("Retry pending", "Yes" if failed_turn else "No")]),
                         ("Model", [("Name", args.model), ("Thinking", agent.thinking_level),
                                    ("Context window", f"{args.context_window:,} tokens"),
@@ -920,7 +961,10 @@ def main():
                         agent.terminal.status("Ticket not found", "Use /tickets to see ticket IDs.", style="yellow")
                     elif action == "/show":
                         state = ticket_status(ticket, approved)
-                        agent.terminal.ticket_details(key, state, ticket)
+                        escalation = pending_escalations().get(key)
+                        agent.terminal.ticket_details(key, "escalated" if escalation else state, ticket)
+                        if escalation:
+                            agent.terminal.status("Planner escalation", escalation["findings"], style="yellow")
                     elif ticket_status(ticket, approved) != "draft":
                         print(f"Ticket {key} is {ticket_status(ticket, approved)}. Use /show {key} for details.")
                     else:
@@ -931,6 +975,10 @@ def main():
                             agent.event("harness", "implementation.cancelled", {"ticket": key})
                             agent.terminal.status("Execution interrupted",
                                                   "Workspace restored. Use /approve to resume from the last saved workflow step.",
+                                                  style="yellow")
+                        except PlannerEscalation as error:
+                            workspace.git("reset", "--hard", base)
+                            agent.terminal.status("Planner escalation", f"{error} Ask the Planner to revise {key}.",
                                                   style="yellow")
                         except (KeyError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
                             workspace.git("reset", "--hard", base)
@@ -946,7 +994,8 @@ def main():
                     continue
             operator = {"role": "operator", "text": line}
             try:
-                answer = plan(agent, workspace, base, project, [*history, operator], drafts, memory)
+                answer = plan(agent, workspace, base, project, [*history, operator], drafts, memory,
+                              escalations=pending_escalations())
             except KeyboardInterrupt:
                 failed_turn = line
                 save_state()

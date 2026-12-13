@@ -222,13 +222,23 @@ verified commit. Whether a model server stops computing when the HTTP
 connection closes depends on the server.
 
 
-After each Coder attempt, the harness checks the write scope and runs the
-approved verification command before invoking the Reviewer. A failing check
-returns its exit code and log to the Coder. The initial attempt and up to two
-repairs share one budget across the ticket, including review-driven changes.
-Both reviewers can run the approved command on a disposable copy. The final
-Reviewer receives the successful gate result and may rerun it if needed.
-A failed rerun also prevents approval. Toolchain failures stop execution.
+Before the Test Reviewer runs, the harness executes the approved verification
+command on the test-only commit. An unexpectedly green run goes back to the
+Test Engineer. On a red run, the Test Reviewer inspects the log to check that
+the failure is relevant to the acceptance criteria. The reviewer also checks
+coverage, appropriate public test boundaries, and specified edge cases.
+
+After each Coder attempt, the harness checks the write scope and requires a
+green verification result before final review. A red result returns the
+verification log to the Coder. Each writing role has one initial attempt and
+up to two repairs. Missing tools or container failures stop execution.
+
+Both reviewers can read files and diffs and submit a verdict. They receive
+the relevant gate result. Reviewers can approve, request a targeted repair,
+or escalate. A clear test defect found in final review can return to the
+Test Engineer while repair attempts remain. Escalations and exhausted budgets
+save the findings, commit and gate evidence for the Planner. Ask the Planner
+to revise the escalated ticket in chat. The unchanged ticket stays paused.
 
 
 ## Resume a chat session

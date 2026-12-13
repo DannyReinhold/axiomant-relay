@@ -3,7 +3,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
-from harness import VerificationEnvironmentError, Workspace, implementation
+from harness import PlannerEscalation, VerificationEnvironmentError, Workspace, implementation
 
 
 class VerificationTest(unittest.TestCase):
@@ -56,45 +56,62 @@ class CoderGateTest(unittest.TestCase):
         self.roles = []
         self.feedback = []
 
-    def implementation(self, codes, *, rerun=False):
+    def implementation(self, codes, *, test_verdict="approve", coder_verdict="approve", save_checkpoint=None):
         self.workspace.verify.side_effect = [{"exitCode": code, "log": f"log {code}"} for code in codes]
 
-        def run(role, context, tools):
+        def run(role, context, tools, *, stop_after=None):
             self.roles.append(role)
             if role in ("test-reviewer", "reviewer"):
-                self.assertIn("verify", tools)
-                self.assertNotIn("apply_patch", tools)
+                self.assertEqual(set(tools), {"list_files", "read_file", "read_diff", "submit_verdict"})
+                self.assertEqual(stop_after, "submit_verdict")
+                code = context["verificationGate"]["exitCode"]
                 if role == "reviewer":
-                    self.assertEqual(context["verificationGate"]["exitCode"], 0)
-                    if rerun and self.roles.count("reviewer") == 1:
-                        self.assertEqual(tools["verify"][1]()["exitCode"], 1)
-                        return ""
-                tools["submit_verdict"][1](decision="approve", findings="OK")
-            if role == "coder":
+                    self.assertEqual(code, 0)
+                    decision = coder_verdict
+                else:
+                    self.assertNotEqual(code, 0)
+                    decision = test_verdict
+                tools["submit_verdict"][1](decision=decision, findings="Ticket requirement checked")
+            if role in ("coder", "test-engineer"):
                 self.feedback.append(context["feedback"])
             return "finished"
 
         self.agent.run.side_effect = run
         return implementation(self.agent, self.workspace, "base",
                               {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}},
-                              {"id": "TICKET-1", "owner": "game"})
+                              {"id": "TICKET-1", "owner": "game"}, save_checkpoint=save_checkpoint)
 
-    def test_red_gate_returns_log_to_coder_before_reviewer_runs(self):
-        self.assertEqual(self.implementation([1, 0]), "commit")
+    def test_red_coder_gate_returns_log_to_coder_before_reviewer_runs(self):
+        self.assertEqual(self.implementation([1, 1, 0]), "commit")
         self.assertEqual(self.roles, ["test-engineer", "test-reviewer", "coder", "coder", "reviewer"])
-        self.assertEqual(self.feedback[1], {"source": "verificationGate", "exitCode": 1, "log": "log 1"})
-        self.assertEqual(self.workspace.verify.call_count, 2)
+        self.assertEqual(self.feedback[2], {"source": "verificationGate", "exitCode": 1, "log": "log 1"})
+        self.assertEqual(self.workspace.verify.call_count, 3)
 
-    def test_persistently_red_gate_stops_after_two_repairs(self):
-        with self.assertRaisesRegex(ValueError, "still failing after three Coder attempts"):
-            self.implementation([1, 1, 1])
+    def test_persistently_red_coder_gate_escalates_after_two_repairs(self):
+        saved = []
+        with self.assertRaisesRegex(PlannerEscalation, "still failing after three Coder attempts"):
+            self.implementation([1, 1, 1, 1], save_checkpoint=saved.append)
         self.assertEqual(self.roles.count("coder"), 3)
         self.assertNotIn("reviewer", self.roles)
+        self.assertEqual(saved[-1]["stage"], "planner-escalation")
 
-    def test_reviewer_rerun_failure_routes_back_to_coder(self):
-        self.assertEqual(self.implementation([0, 1, 0], rerun=True), "commit")
-        self.assertEqual(self.roles[-4:], ["coder", "reviewer", "coder", "reviewer"])
-        self.assertEqual(self.feedback[1]["exitCode"], 1)
+    def test_green_test_gate_returns_to_test_engineer(self):
+        self.assertEqual(self.implementation([0, 1, 0]), "commit")
+        self.assertEqual(self.roles, ["test-engineer", "test-engineer", "test-reviewer", "coder", "reviewer"])
+        self.assertEqual(self.feedback[1]["expected"], "red")
+
+    def test_both_reviewers_can_escalate_without_implementation_rework(self):
+        for role, codes, verdicts in (
+            ("test-reviewer", [1], {"test_verdict": "escalate"}),
+            ("reviewer", [1, 0], {"coder_verdict": "escalate"}),
+        ):
+            with self.subTest(role=role):
+                saved = []
+                with self.assertRaisesRegex(PlannerEscalation, "Ticket requirement checked"):
+                    self.implementation(codes, save_checkpoint=saved.append, **verdicts)
+                self.assertEqual(self.roles[-1], role)
+                self.assertEqual(saved[-1]["stage"], "planner-escalation")
+                self.assertEqual(saved[-1]["escalation"]["source"], role)
 
     def test_resume_final_review_skips_test_coder_and_gate(self):
         state = {"stage": "reviewer", "head": "verified", "testCommit": "tested",
@@ -102,7 +119,7 @@ class CoderGateTest(unittest.TestCase):
                  "gate": {"exitCode": 0, "log": "passed"}}
         project = {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}}
 
-        def review(role, context, tools):
+        def review(role, context, tools, *, stop_after=None):
             self.assertEqual(role, "reviewer")
             self.assertEqual(context["verificationGate"], state["gate"])
             tools["submit_verdict"][1](decision="approve", findings="OK")

@@ -60,6 +60,17 @@ class ContextManagementTest(unittest.TestCase):
             "question": "How should the keyboard controls be introduced?", "projectBrief": "An offline maze",
         }))
 
+    def test_planner_can_read_escalated_review_evidence(self):
+        evidence = {"source": "test-reviewer", "findings": "Two criteria conflict.",
+                    "verificationGate": {"exitCode": 1, "log": "failed assertion"}}
+
+        class FakeAgent:
+            def run(agent, role, context, tools):
+                self.assertEqual(context["escalatedTickets"], ["TICKET-1"])
+                return tools["read_escalation"][1](ticket_id="TICKET-1")
+
+        self.assertEqual(plan(FakeAgent(), None, None, None, [], {}, escalations={"TICKET-1": evidence}), evidence)
+
     def test_usage_can_increase_estimate_for_later_requests(self):
         budget = ContextBudget(8192, 2048)
         messages = [{"role": "user", "content": "example " * 80}]

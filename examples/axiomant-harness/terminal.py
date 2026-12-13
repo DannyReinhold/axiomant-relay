@@ -86,7 +86,7 @@ class Terminal:
         table.add_column("Owner", style="dim", overflow="fold")
         table.add_column("Title / dependencies", ratio=1, overflow="fold")
         for key, state, owner, title, waiting in rows:
-            style = {"draft": "cyan", "blocked": "yellow", "implemented": "green"}[state]
+            style = {"draft": "cyan", "blocked": "yellow", "implemented": "green", "escalated": "magenta"}[state]
             description = Text(clean(title))
             if waiting:
                 description.append(f"\nWaiting for {clean(waiting)}", style="dim")
@@ -116,7 +116,7 @@ class Terminal:
                 value = json.dumps(value, ensure_ascii=False)
             rows.append((labels.get(field, field), value))
         self.sections(title, [("Ticket details", rows)],
-                      accent={"draft": "cyan", "blocked": "yellow", "implemented": "green"}[state])
+                      accent={"draft": "cyan", "blocked": "yellow", "implemented": "green", "escalated": "magenta"}[state])
 
     def json_document(self, title, value):
         document = json.dumps(value, indent=2, ensure_ascii=False)
