@@ -819,7 +819,7 @@ def main():
     parser.add_argument("--project", type=Path, help="optional project brief and execution configuration")
     parser.add_argument("--model", required=True)
     parser.add_argument("--image", help="trusted image containing the configured verification tools")
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path, help="session directory (default: axiomant-harness in the Git directory)")
     parser.add_argument("--ticket", type=Path, help="run one already approved ticket without chat")
     parser.add_argument("--local", action="store_true", help="use a 600-second model timeout for local inference")
     parser.add_argument("--model-timeout", type=int, help="override the model socket timeout in seconds")
@@ -855,6 +855,12 @@ def main():
             parser.error("Start inside a Git working tree or supply --repository")
     if args.base and not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", args.base):
         parser.error("--base requires a full commit ID")
+    if args.out is None:
+        try:
+            git_dir = command(["git", "-C", str(repository), "rev-parse", "--absolute-git-dir"]).strip()
+        except subprocess.CalledProcessError:
+            parser.error("Cannot find the Git directory for the selected repository")
+        args.out = Path(git_dir) / "axiomant-harness"
     args.out.mkdir(parents=True, exist_ok=True)
     timeout = args.model_timeout or (600 if args.local else 180)
     agent = Agent(args.model, args.out / "trace.jsonl", timeout=timeout,

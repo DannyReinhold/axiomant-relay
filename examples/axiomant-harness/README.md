@@ -23,6 +23,18 @@ The harness keeps changes in its isolated checkout and publishes completed
 tickets to the target repository as Git refs.
 
 
+For the standard interactive session, `--out` can also be omitted:
+
+```sh
+python3 /path/to/axiomant-relay/examples/axiomant-harness/harness.py --model MODEL_ID --local
+```
+
+The harness opens the default session in the Git metadata directory under
+`axiomant-harness/` (usually `.git/axiomant-harness/`). It resumes that session
+on the next launch. Supply a separate `--out` to keep multiple sessions for
+the same worktree. The Git repository still needs an initial commit, and
+the model endpoint is configured via `RELAY_MODEL_ENDPOINT`.
+
 Describe the product in chat. Omitting `--project` starts with no predefined
 product or technology. The planner can consult specialists and save drafts
 with logical owner IDs. Use a fresh `--out` for a new product. Reusing an
