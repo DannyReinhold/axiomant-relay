@@ -66,3 +66,52 @@ class ContextManagementTest(unittest.TestCase):
         before = budget.estimate(messages)
         budget.observe(messages, [], {"prompt_tokens": 550})
         self.assertGreater(budget.estimate(messages), before)
+
+
+class PlannerCompactionFallbackTest(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import Mock
+        from harness import Agent
+        self.agent = Mock()
+        self.agent.messages = Agent.messages
+        self.agent.budget = ContextBudget(16000, 4096)
+        self.agent.thinking_level = "low"
+        self.agent.run.return_value = "planned"
+        self.history = [{"role": "operator" if i % 2 == 0 else "planner", "text": "past " * 480}
+                        for i in range(13)]
+        self.memory = {"through": 0, "summary": ""}
+
+    def call_plan(self):
+        return plan(self.agent, None, None, None, self.history, {}, self.memory)
+
+    def test_summary_disables_thinking_and_leaves_output_limit_to_regular_request(self):
+        self.agent.request.return_value = {"content": "Build an original maze game."}
+        self.assertEqual(self.call_plan(), "planned")
+        body = self.agent.request.call_args.args[2]
+        self.assertEqual(body["reasoning_effort"], "none")
+        self.assertNotIn("max_tokens", body)
+        self.assertGreater(self.memory["through"], 0)
+        self.assertEqual(self.agent.run.call_args.args[1]["conversation"][-3:], self.history[-3:])
+
+    def test_provider_truncation_uses_current_context_if_it_fits(self):
+        from model_stream import ModelOutputLimit
+        self.agent.request.side_effect = ModelOutputLimit("truncated")
+        self.assertEqual(self.call_plan(), "planned")
+        self.assertEqual(self.memory, {"through": 0, "summary": ""})
+        self.assertEqual(self.agent.run.call_args.args[1]["conversation"], self.history)
+        self.assertTrue(self.agent.event.call_args.args[2]["continued"])
+
+    def test_oversized_summary_is_not_saved(self):
+        self.agent.request.return_value = {"content": "expanded " * 5000}
+        self.assertEqual(self.call_plan(), "planned")
+        self.assertEqual(self.memory, {"through": 0, "summary": ""})
+        self.assertTrue(self.agent.event.call_args.args[2]["continued"])
+
+    def test_failure_over_the_hard_budget_never_sends_planner_request(self):
+        from model_stream import ModelError
+        self.history.extend(self.history)
+        self.agent.request.side_effect = ModelError("unavailable")
+        with self.assertRaisesRegex(ModelError, "exceeds the input budget"):
+            self.call_plan()
+        self.agent.run.assert_not_called()
+        self.assertEqual(self.memory, {"through": 0, "summary": ""})

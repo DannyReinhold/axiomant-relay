@@ -31,9 +31,12 @@ class ThinkingLevelTest(unittest.TestCase):
             agent.request("planner", 1, body.copy())
             agent.thinking_level = "high"
             agent.request("planner-compaction", 1, body.copy())
+            agent.request("planner-compaction", 2, {**body, "reasoning_effort": "none"})
             agent.thinking_level = "provider"
             agent.request("security", 1, body.copy())
 
         self.assertEqual(requests[0]["reasoning_effort"], "low")
         self.assertEqual(requests[1]["reasoning_effort"], "high")
-        self.assertNotIn("reasoning_effort", requests[2])
+        self.assertEqual(requests[2]["reasoning_effort"], "none")
+        self.assertEqual(requests[2]["max_tokens"], agent.budget.reserve)
+        self.assertNotIn("reasoning_effort", requests[3])

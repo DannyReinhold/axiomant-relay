@@ -125,7 +125,7 @@ trace when reported or calculable.
 ### Thinking effort
 
 The harness sends `reasoning_effort: low` by default on model calls, including
-specialists and context compaction. Start it with `--thinking-level high` for
+specialists. Context compaction requests disabled thinking where supported. Start it with `--thinking-level high` for
 a different default, or use `/thinking high` in chat to change subsequent
 calls for the current process. The choices are `none`, `low`, `medium`, `high`
 and `provider`. Use `provider` to omit the field if the endpoint does not
@@ -149,7 +149,10 @@ its estimate upward when provider counts indicate higher token use. When
 actual prompt usage is available it replaces the estimate in the row.
 
 At 80% of the input budget, the planner incrementally summarizes older
-conversation while keeping recent messages verbatim. The summary and the full
+conversation while keeping recent messages verbatim. Compaction uses the
+regular response reserve, checks that the summary reduces the prompt, and
+continues with the current context if compaction fails and the prompt still
+fits the input budget. The summary and the full
 conversation are saved with the session. Specialist calls receive a focused
 question and optional project brief. Drafts are indexed in the planner prompt
 and available in full through `read_draft`. If a tool loop runs out of budget,
