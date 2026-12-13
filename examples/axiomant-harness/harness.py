@@ -21,6 +21,7 @@ from terminal import Terminal
 
 PROMPTS = json.loads(Path(__file__).with_name("workflows.json").read_text(encoding="utf-8"))
 MAX_TEXT = 24000
+CONSULTATIONS = {"consult_ux": "ux", "consult_security": "security", "inspect_code": "code-analysis"}
 
 
 def command(args, *, data=None, timeout=30):
@@ -200,7 +201,7 @@ class Agent:
                     arguments = json.loads(raw_arguments)
                 except (TypeError, ValueError):
                     pass
-                self.terminal.tool_started(label, display_name, arguments)
+                self.terminal.tool_started(label, display_name, arguments, recipient=CONSULTATIONS.get(display_name))
                 try:
                     if not isinstance(arguments, dict):
                         raise ValueError("Expected tool arguments as a JSON object")
@@ -233,8 +234,7 @@ def read_tools(workspace, base):
 def plan(agent, workspace, base, project, history, drafts):
     tools = {}
     unavailable = set()
-    for name in ("ux", "security", "code-analysis"):
-        worker = name
+    for name, worker in CONSULTATIONS.items():
 
         def consult(question, worker=worker):
             if worker in unavailable:
@@ -246,7 +246,6 @@ def plan(agent, workspace, base, project, history, drafts):
                 unavailable.add(worker)
                 raise
 
-        name = "inspect_code" if name == "code-analysis" else f"consult_{name}"
         tools[name] = (tool(name, f"Ask the {worker} expert", "question"), consult)
 
     def draft(ticket_json):

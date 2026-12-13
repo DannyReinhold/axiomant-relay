@@ -41,9 +41,18 @@ class Terminal:
             line.append(clean(message), style=style)
             self.console.print(line, highlight=False)
 
-    def tool_started(self, label, name, arguments):
-        self.status(label, f"TOOL > {name}", style="bold yellow")
-        self.show_preview(arguments)
+    def tool_started(self, label, name, arguments, *, recipient=None):
+        question = arguments.get("question") if isinstance(arguments, dict) else None
+        if recipient is None or not isinstance(question, str):
+            self.status(label, f"TOOL > {name}", style="bold yellow")
+            self.show_preview(arguments)
+            return
+        self.status(label, f"DELEGATE > {recipient} ({name})", style="bold yellow")
+        lines = "\n".join(f"  {line}" for line in clean(question).split("\n"))
+        if self.console is None:
+            print(lines, flush=True)
+        else:
+            self.console.print(Text(lines), highlight=False)
 
     def tool_finished(self, label, name, result, duration, failed):
         outcome = "FAILED" if failed else "OK"

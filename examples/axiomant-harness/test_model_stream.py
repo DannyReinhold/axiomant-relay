@@ -4,6 +4,7 @@ import json
 import unittest
 
 from model_stream import ModelError, Progress, read_stream
+from terminal import Terminal
 
 
 def events(*items):
@@ -43,6 +44,19 @@ class StreamingTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), Progress("planner #1", 10, True, lambda _: None) as progress:
             with self.assertRaisesRegex(ModelError, "closed before"):
                 read_stream(chunks, progress)
+
+
+    def test_delegation_prints_full_question_before_specialist_output(self):
+        output = io.StringIO()
+        question = "\n".join(["Consider these requirements"] * 30 + ["What roles may check out a copy?"])
+        terminal = Terminal(plain=True)
+        with contextlib.redirect_stdout(output):
+            terminal.tool_started("planner #1", "consult_security", {"question": question}, recipient="security")
+            terminal.status("security #1", "request sent")
+        log = output.getvalue()
+        self.assertIn("DELEGATE > security (consult_security)", log)
+        self.assertEqual(log.count("Consider these requirements"), 30)
+        self.assertLess(log.index("What roles may check out a copy?"), log.index("request sent"))
 
 
 if __name__ == "__main__":
