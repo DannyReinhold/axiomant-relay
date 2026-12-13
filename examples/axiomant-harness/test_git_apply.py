@@ -24,6 +24,11 @@ class GitApplyTest(unittest.TestCase):
         self.workspace.apply(patch, self.base, [self.path], [])
         self.assertEqual(self.workspace.git("show", ":probe.txt"), "alpha\nbeta\nmarker\n")
 
+    def test_recounts_incorrect_hunk_counts_without_disabling_context_checks(self):
+        patch = "--- a/probe.txt\n+++ b/probe.txt\n@@ -1,2 +1,2 @@\n alpha\n beta\n+marker\n"
+        self.workspace.apply(patch, self.base, [self.path], [])
+        self.assertEqual(self.workspace.git("show", ":probe.txt"), "alpha\nbeta\nmarker\n")
+
     def test_git_diagnostic_is_visible_and_invalid_patch_leaves_index_intact(self):
         patch = "--- a/probe.txt\n+++ b/probe.txt\n@@ -1,2 +1,3 @@\n stale context\n beta\n+marker\n"
         with self.assertRaisesRegex(ValueError, "patch does not apply"):

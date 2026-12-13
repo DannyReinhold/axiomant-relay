@@ -93,3 +93,14 @@ class WriterRetryTest(unittest.TestCase):
                 self.assertEqual(sent[index]["tool_choice"]["function"]["name"], "append_test")
                 self.assertEqual([item["function"]["name"] for item in sent[index]["tools"]], ["append_test"])
             self.assertNotIn("tool_choice", sent[-1])
+
+    def test_model_call_budget_is_enforced_and_reported(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"RELAY_MODEL_ENDPOINT": "http://127.0.0.1:1"}
+        ), contextlib.redirect_stdout(io.StringIO()):
+            agent = Agent("fixture", Path(directory) / "trace.jsonl", plain=True, model_call_budget=2)
+            tools = {"apply_patch": (tool("apply_patch", "Write a patch", "patch"), lambda patch: "applied")}
+            with patch.object(agent, "request", side_effect=[patch_call("one", "first"), patch_call("two", "second")]) as request:
+                with self.assertRaisesRegex(RuntimeError, "used all 2 model calls"):
+                    agent.run("coder", {}, tools)
+            self.assertEqual(request.call_count, 2)

@@ -211,7 +211,7 @@ class Workspace:
         return self.apply(patch, base, allowed, forbidden)
 
     def git_apply(self, patch, *, check=False):
-        args = ["git", "-C", str(self.path), "apply", "--index"]
+        args = ["git", "-C", str(self.path), "apply", "--index", "--recount"]
         if check:
             args.append("--check")
         result = subprocess.run([*args, "-"], input=patch, capture_output=True, timeout=30)
@@ -244,7 +244,7 @@ def tool(name, description, *parameters):
 
 
 class Agent:
-    def __init__(self, model, trace, *, timeout=180, stream=True, show_reasoning=True, plain=False, stream_usage=False, budget=None, thinking_level="low"):
+    def __init__(self, model, trace, *, timeout=180, stream=True, show_reasoning=True, plain=False, stream_usage=False, budget=None, thinking_level="low", model_call_budget=None):
         self.model = model
         self.trace = trace
         self.endpoint = os.environ["RELAY_MODEL_ENDPOINT"]
@@ -253,6 +253,7 @@ class Agent:
         self.stream = stream
         self.stream_usage = stream_usage
         self.thinking_level = thinking_level
+        self.model_call_budget = model_call_budget
         self.show_reasoning = show_reasoning
         self.terminal = Terminal(plain=plain)
         self.budget = budget if budget is not None else ContextBudget(16384, DEFAULT_RESPONSE_RESERVE)
@@ -370,7 +371,8 @@ class Agent:
         short_patch_retries = 0
         recovering_writer = False
         recovery_tool = "append_test" if role == "test-engineer" and "append_test" in tools else "apply_patch"
-        for turn in range(1, 17):
+        call_limit = self.model_call_budget or (24 if role in WRITER_ROLES else 16)
+        for turn in range(1, call_limit + 1):
             active_tools = {recovery_tool: tools[recovery_tool]} if recovering_writer else tools
             active_definitions = [tools[recovery_tool][0]] if recovering_writer else definitions
             selected = self.budget.tool_context(messages, active_definitions)
@@ -390,7 +392,7 @@ class Agent:
                 message = self.request(role, turn, body)
             except ModelOutputLimit:
                 if (recovering_writer or short_patch_retries >= 3 or role not in WRITER_ROLES
-                        or "apply_patch" not in tools or turn == 16):
+                        or "apply_patch" not in tools or turn == call_limit):
                     raise
                 short_patch_retries += 1
                 recovering_writer = True
@@ -458,7 +460,8 @@ class Agent:
                 if name == stop_after and not failed:
                     return ""
                 messages.append({"role": "tool", "tool_call_id": tool_id, "content": json.dumps(output)})
-        raise ModelError(f"{role} exhausted its model call budget")
+        raise ModelError(f"{role} used all {call_limit} model calls without finishing. "
+                         "Use --model-call-budget to allow more calls for a role.")
 
 
 def read_tools(workspace, base):
@@ -874,7 +877,11 @@ def main():
     parser.add_argument("--context-window", type=int, default=16384, help="effective provider context window in tokens")
     parser.add_argument("--response-reserve", type=int, default=DEFAULT_RESPONSE_RESERVE,
                         help="tokens reserved and allowed for each response (default: %(default)s)")
+    parser.add_argument("--model-call-budget", type=int,
+                        help="maximum model calls per role invocation (default: 24 for writers, 16 otherwise)")
     args = parser.parse_args()
+    if args.model_call_budget is not None and args.model_call_budget < 1:
+        parser.error("--model-call-budget must be positive")
     if args.response_reserve < 1 or args.context_window - args.response_reserve < 1024:
         parser.error("--context-window must leave at least 1024 input tokens after --response-reserve")
     if args.model_timeout is not None and args.model_timeout <= 0:
@@ -908,7 +915,8 @@ def main():
     agent = Agent(args.model, args.out / "trace.jsonl", timeout=timeout,
                   stream=not args.no_stream, show_reasoning=not args.hide_reasoning, plain=args.plain,
                   stream_usage=args.stream_usage, thinking_level=args.thinking_level,
-                  budget=ContextBudget(args.context_window, args.response_reserve))
+                  budget=ContextBudget(args.context_window, args.response_reserve),
+                  model_call_budget=args.model_call_budget)
     state_file = args.out / "state.json"
     state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
     if state:

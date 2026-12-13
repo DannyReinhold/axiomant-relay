@@ -228,6 +228,11 @@ continues with its normal tools. Up to three separated recoveries are possible
 within the role's turn limit. A second consecutive truncation stops the
 attempt. Earlier completed tool calls remain in effect during recovery.
 
+Git recounts hunk line counts while still checking patch context and write
+scope. Writing roles default to 24 model calls per invocation; other roles
+default to 16. Use `--model-call-budget` to change this limit. It is separate
+from the output token budget of a single response.
+
 
 In interactive mode, Ctrl+C interrupts the current model request or ticket
 execution and returns to the prompt. Drafts created before the interruption
