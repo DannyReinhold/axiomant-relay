@@ -112,6 +112,13 @@ class Agent:
             visible = {key: message[key] for key in ("content", "tool_calls", "reasoning_content") if key in message}
             messages.append({"role": "assistant", **visible})
             self.event(role, "model.responded", {"message": visible, "usage": result.get("usage")})
+            usage = result.get("usage")
+            if usage:
+                print(f"  [{role}] tokens: prompt={usage.get('prompt_tokens')} "
+                      f"completion={usage.get('completion_tokens')} total={usage.get('total_tokens')}", flush=True)
+            reasoning = message.get("reasoning_content")
+            if reasoning:
+                print(f"  [{role}] thinking: {reasoning}", flush=True)
             if not message.get("tool_calls"):
                 return message.get("content") or ""
             for call in message["tool_calls"]:
