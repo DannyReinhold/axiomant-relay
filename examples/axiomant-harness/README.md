@@ -25,8 +25,8 @@ output directory restores its conversation and drafts.
 Run `/approve ID` to prepare implementation inside the same session.
 The harness proposes the implementation and test paths, Docker image and
 verification command for that ticket. It displays the exact settings
-before making changes. Type `approve ID` at the confirmation prompt or
-press Enter to cancel. Docker is needed for execution, and an explicit
+before making changes. At the `[Y/n]` prompt, press Enter to approve or type
+`n` to cancel. Docker is needed for execution, and an explicit
 `--image` overrides the proposed image name.
 
 Confirmed settings are saved with the ticket and base commit in `state.json`.

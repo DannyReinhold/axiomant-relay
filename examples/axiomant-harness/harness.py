@@ -18,7 +18,7 @@ import uuid
 from chat_input import ChatInput
 from model_stream import ModelError, ModelOutputLimit, Progress, check_finish_reason, read_stream
 from context_budget import ContextBudget, compact_history, dump
-from execution_plan import execution_project, validated_execution_plan
+from execution_plan import confirm_execution, execution_project, validated_execution_plan
 from terminal import Terminal, clean
 
 
@@ -592,11 +592,7 @@ def main():
             print(f"Execution proposal for {clean(key)} at {base[:12]}")
             print(json.dumps(proposal, indent=2, ensure_ascii=True))
             print("Verification runs inside the selected Docker image with no network access from the container.")
-            try:
-                confirmation = input(f"Type approve {key} to start, or press Enter to cancel: ")
-            except (EOFError, KeyboardInterrupt):
-                confirmation = ""
-            if confirmation.strip() != f"approve {key}":
+            if not confirm_execution(clean(key)):
                 print("Execution cancelled. The ticket is still a draft.")
                 agent.event("harness", "execution.cancelled", {"ticket": key})
                 return None

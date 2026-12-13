@@ -67,3 +67,17 @@ def execution_project(ticket, proposal):
         "owners": {owner: {key: proposal[key] for key in ("implementation", "tests")}},
         "bootstrapOwner": owner if ticket.get("kind") == "bootstrap" else None,
     }
+
+
+
+def confirm_execution(ticket_id):
+    while True:
+        try:
+            answer = input(f"Apply these settings and run {ticket_id}? [Y/n] ").strip().casefold()
+        except (EOFError, KeyboardInterrupt):
+            return False
+        if answer in ("", "y", "yes"):
+            return True
+        if answer in ("n", "no"):
+            return False
+        print("Please enter y or n.")

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from execution_plan import validated_execution_plan
+from execution_plan import confirm_execution, validated_execution_plan
 import harness
 
 
@@ -23,6 +23,16 @@ class ExecutionApprovalTest(unittest.TestCase):
                           {"image": "--privileged"}, {"verificationCommand": "node --test"}):
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 validated_execution_plan(PLAN | overrides, TICKET)
+
+    def test_interrupted_confirmation_does_not_accept_default(self):
+        for interruption in (EOFError, KeyboardInterrupt):
+            with self.subTest(interruption=interruption), patch("builtins.input", side_effect=interruption):
+                self.assertFalse(confirm_execution("PACMAN-001"))
+
+    def test_invalid_confirmation_is_asked_again(self):
+        with patch("builtins.input", side_effect=["maybe", "YeS"]) as prompt, contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(confirm_execution("PACMAN-001"))
+        self.assertEqual(prompt.call_count, 2)
 
     def test_open_session_requires_confirmation_before_implementation(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -51,7 +61,7 @@ class ExecutionApprovalTest(unittest.TestCase):
             ), patch("harness.propose_execution", return_value=PLAN), patch(
                 "harness.implementation", side_effect=implement
             ) as implementation, patch("builtins.input", side_effect=[
-                "/approve PACMAN-001", "", "/approve PACMAN-001", "approve PACMAN-001", "/quit",
+                "/approve PACMAN-001", "n", "/approve PACMAN-001", "", "/quit",
             ]), contextlib.redirect_stdout(io.StringIO()) as output:
                 harness.main()
 
