@@ -41,6 +41,31 @@ planning roles receive the project brief and conversation. Include relevant
 Vernac reference excerpts and architecture information in the project
 configuration for the prototype.
 
+### Observe a local model
+
+Add `--local` to the harness command for a 600-second model socket timeout.
+`--model-timeout SECONDS` sets an explicit timeout. Without either option the
+timeout is 180 seconds. This is a timeout for blocking socket operations,
+including waiting for response headers or for further stream data.
+
+The harness requests streaming by default. It prints provider-supplied
+reasoning and response text as they arrive, labels requests by role and turn,
+and shows model and tool durations. While waiting it prints status updates.
+Reasoning is available only if the endpoint includes it in its response.
+For an endpoint that rejects streaming, use `--no-stream`. JSON responses
+remain visible once received. Use `--hide-reasoning` to suppress reasoning in
+the terminal. The trace still records provider-supplied reasoning and model
+payloads, so handle the output directory accordingly.
+
+`trace.jsonl` records correlated request, headers, first output, completion
+and failure events with elapsed times. Usage appears when supplied by the
+provider. The planner calls specialists when their findings affect the ticket.
+Specialist failures are returned to the planner, and a failed specialist is
+skipped for the rest of that planning turn. A planner failure leaves the chat
+open and keeps drafts already saved in that session. Use `/retry` to submit the
+failed operator request again with the current drafts.
+
+
 Implementation proceeds through Test Engineer, Test Reviewer, Coder and
 Reviewer. Test changes and implementation changes are staged through a
 path-restricted patch tool and checked before creating Git commits. Reviewers
