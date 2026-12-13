@@ -1,8 +1,9 @@
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
-from harness import Workspace
+from harness import Workspace, default_base
 
 
 class GitApplyTest(unittest.TestCase):
@@ -46,3 +47,18 @@ class GitApplyTest(unittest.TestCase):
             self.workspace.append_test("index.html", "bad", base, ["tests"], [])
         with self.assertRaisesRegex(ValueError, "1200"):
             self.workspace.append_test(path, "x" * 1201, base, ["tests"], [])
+
+    def test_unborn_repository_gets_reusable_private_baseline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            repo = Workspace(path, None, [])
+            repo.git("init")
+            (path / "local.txt").write_text("leave intact", encoding="utf-8")
+            head = repo.git("symbolic-ref", "HEAD")
+            base = default_base(path)
+            self.assertEqual(default_base(path), base)
+            self.assertEqual(repo.git("symbolic-ref", "HEAD"), head)
+            with self.assertRaises(subprocess.CalledProcessError):
+                repo.git("rev-parse", "--verify", "HEAD")
+            self.assertEqual(repo.git("ls-tree", "-r", base), "")
+            self.assertEqual((path / "local.txt").read_text(encoding="utf-8"), "leave intact")

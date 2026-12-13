@@ -812,6 +812,32 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             raise ValueError(f"Unknown ticket checkpoint stage: {stage}")
 
 
+def default_base(repository):
+    git = ["git", "-C", str(repository)]
+    try:
+        return command([*git, "rev-parse", "--verify", "HEAD^{commit}"]).strip()
+    except subprocess.CalledProcessError:
+        # A detached or broken HEAD must not be silently treated as a fresh repository.
+        branch = command([*git, "symbolic-ref", "--quiet", "HEAD"]).strip()
+        head_ref = subprocess.run([*git, "show-ref", "--verify", "--quiet", branch], capture_output=True)
+        if head_ref.returncode != 1:
+            raise
+
+    ref = "refs/relay/harness/empty-base"
+    try:
+        return command([*git, "rev-parse", "--verify", f"{ref}^{{commit}}"]).strip()
+    except subprocess.CalledProcessError:
+        tree = command([*git, "mktree"], data="").strip()
+        commit = command([*git, "-c", "user.name=Relay Harness", "-c", "user.email=harness@localhost",
+                          "-c", "commit.gpgSign=false", "commit-tree", tree,
+                          "-m", "Initialize empty Relay Harness baseline"]).strip()
+        try:
+            command([*git, "update-ref", ref, commit, "0" * len(commit)])
+        except subprocess.CalledProcessError:
+            return command([*git, "rev-parse", "--verify", f"{ref}^{{commit}}"]).strip()
+        return commit
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", type=Path, help="target Git repository (default: current directory)")
@@ -875,9 +901,9 @@ def main():
     base = state.get("base") or args.base
     if not base:
         try:
-            base = command(["git", "-C", str(repository), "rev-parse", "--verify", "HEAD^{commit}"]).strip()
+            base = default_base(repository)
         except subprocess.CalledProcessError:
-            parser.error("The repository needs an initial commit or an explicit --base")
+            parser.error("Cannot resolve HEAD or initialize an empty harness baseline; supply --base if appropriate")
     history = state.get("history", [])
     drafts = state.get("drafts", {})
     memory = state.get("contextMemory", {"through": 0, "summary": ""})
