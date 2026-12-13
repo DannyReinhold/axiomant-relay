@@ -206,6 +206,15 @@ calls remain in effect. The truncated turn contributes no tool calls, and
 the retry does not increase the configured token budget.
 
 
+In interactive mode, Ctrl+C interrupts the current model request or ticket
+execution and returns to the prompt. Drafts created before the interruption
+are saved. Use `/retry` to repeat an interrupted planning request or enter
+a corrected request. Interrupted implementation restores the temporary Git
+workspace to the last completed ticket. Use `/approve ID` to start that ticket
+again. Whether a model server stops computing when the HTTP connection closes
+depends on the server.
+
+
 ## Resume a chat session
 
 The output directory may be reused. Session state — conversation history,

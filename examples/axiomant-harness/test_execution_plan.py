@@ -34,7 +34,7 @@ class ExecutionApprovalTest(unittest.TestCase):
             self.assertTrue(confirm_execution("PACMAN-001"))
         self.assertEqual(prompt.call_count, 2)
 
-    def test_open_session_requires_confirmation_before_implementation(self):
+    def test_open_session_survives_aborts_and_can_retry(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             repo = Path(temp_dir) / "repo"
             repo.mkdir()
@@ -49,22 +49,44 @@ class ExecutionApprovalTest(unittest.TestCase):
             cmdline = ["harness.py", "--repository", str(repo), "--base", base,
                        "--model", "fixture", "--out", str(out), "--plain"]
 
+            attempts = []
+
             def implement(agent, workspace, initial, project, ticket):
+                self.assertEqual(workspace.git("status", "--porcelain"), "")
+                attempts.append(ticket["id"])
+                if len(attempts) == 1:
+                    (workspace.path / "index.html").write_text("unfinished", encoding="utf-8")
+                    workspace.git("add", "index.html")
+                    raise KeyboardInterrupt
                 self.assertEqual(workspace.image, PLAN["image"])
                 self.assertEqual(workspace.verification, PLAN["verificationCommand"])
                 self.assertEqual(project["owners"][TICKET["owner"]]["implementation"], ["index.html"])
                 self.assertEqual(json.loads(state.read_text())["executionPlans"][TICKET["id"]]["base"], base)
                 return initial
 
+            def plan(agent, workspace, base, project, history, drafts, memory):
+                saved = json.loads(state.read_text())
+                if saved.get("failedTurn") is None:
+                    drafts["NEW"] = {"id": "NEW", "owner": "pacman-game"}
+                    raise KeyboardInterrupt
+                self.assertEqual(saved["failedTurn"], "try planning")
+                self.assertIn("NEW", saved["drafts"])
+                self.assertEqual(history[-1]["text"], "try planning")
+                return "planned"
+
             with patch.dict(os.environ, {"RELAY_MODEL_ENDPOINT": "http://127.0.0.1:1"}), patch(
                 "sys.argv", cmdline
-            ), patch("harness.propose_execution", return_value=PLAN), patch(
+            ), patch("harness.plan", side_effect=plan) as planner, patch("harness.propose_execution", return_value=PLAN), patch(
                 "harness.implementation", side_effect=implement
             ) as implementation, patch("builtins.input", side_effect=[
-                "/approve PACMAN-001", "n", "/approve PACMAN-001", "", "/quit",
+                "try planning", "/retry", "/approve PACMAN-001", "n",
+                "/approve PACMAN-001", "", "/approve PACMAN-001", "", "/quit",
             ]), contextlib.redirect_stdout(io.StringIO()) as output:
                 harness.main()
 
-            implementation.assert_called_once()
+            self.assertEqual(planner.call_count, 2)
+            self.assertEqual(implementation.call_count, 2)
             self.assertIn("Execution cancelled", output.getvalue())
+            self.assertIn("Execution interrupted", output.getvalue())
+            self.assertIn("Planning interrupted", output.getvalue())
             self.assertEqual(json.loads(state.read_text())["approved"], [TICKET["id"]])

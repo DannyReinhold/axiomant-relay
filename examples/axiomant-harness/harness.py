@@ -286,6 +286,10 @@ class Agent:
                             progress.delta(key, fragment)
                     if message.get("tool_calls"):
                         progress.activity("received tool calls", output=True)
+        except KeyboardInterrupt:
+            trace_phase("model.cancelled", elapsedSeconds=round(time.monotonic() - started, 3),
+                        phase=progress.phase)
+            raise
         except (OSError, HTTPException, ValueError, KeyError, IndexError, TypeError, ModelError) as error:
             elapsed = round(time.monotonic() - started, 3)
             if isinstance(error, TimeoutError) or (
@@ -765,7 +769,7 @@ def main():
         chat = ChatInput()
         mode = "Enter sends. Shift+Enter (if supported) or Ctrl+J adds a line." if chat.editor else "Enter sends; /compose opens multiline input."
         print(f"{mode} /help lists local commands.", flush=True)
-        print("Session state is saved to state.json. Restart with the same --out to resume.")
+        print("Ctrl+C cancels the current operation. /quit exits. Session state is saved in state.json.")
         while True:
             try:
                 line = chat.read()
@@ -835,6 +839,12 @@ def main():
                     else:
                         try:
                             execute(ticket)
+                        except KeyboardInterrupt:
+                            workspace.git("reset", "--hard", base)
+                            agent.event("harness", "implementation.cancelled", {"ticket": key})
+                            agent.terminal.status("Execution interrupted",
+                                                  "Workspace restored. Use /approve to try the ticket again.",
+                                                  style="yellow")
                         except (KeyError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
                             workspace.git("reset", "--hard", base)
                             agent.event("harness", "implementation.failed", str(error))
@@ -850,6 +860,13 @@ def main():
             operator = {"role": "operator", "text": line}
             try:
                 answer = plan(agent, workspace, base, project, [*history, operator], drafts, memory)
+            except KeyboardInterrupt:
+                failed_turn = line
+                save_state()
+                agent.event("harness", "planning.cancelled", {"savedDrafts": len(drafts)})
+                agent.terminal.status("Planning interrupted",
+                                      "Drafts kept. Use /retry or enter a new request.", style="yellow")
+                continue
             except ModelError as error:
                 failed_turn = line
                 save_state()
