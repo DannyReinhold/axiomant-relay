@@ -83,6 +83,10 @@ def command(args, *, data=None, timeout=30):
     ).stdout
 
 
+class VerificationEnvironmentError(RuntimeError):
+    """The verifier could not run in the approved environment."""
+
+
 class Workspace:
     def __init__(self, path, image, verification):
         self.path = path
@@ -92,21 +96,70 @@ class Workspace:
     def git(self, *args, data=None):
         return command(["git", "-C", str(self.path), *args], data=data)
 
+    def verification_settings(self):
+        return {"image": self.image, "command": self.verification, "network": "disabled"}
+
+    def preflight(self):
+        executable = self.verification[0]
+        if "/" in executable and not executable.startswith("/"):
+            return {"status": "deferred", "reason": "Repository-relative executable may be created by the ticket"}
+        result = self.run_verifier_container(
+            """
+            case "$1" in
+                /*) if test -f "$1" && test -x "$1"; then exit 0; fi ;;
+                *)
+                    set -f
+                    IFS=:
+                    for dir in $PATH; do
+                        candidate="${dir:-.}/$1"
+                        if test -f "$candidate" && test -x "$candidate"; then exit 0; fi
+                    done
+                    ;;
+            esac
+            printf '%s\\n' relay-verifier-missing >&2
+            exit 127
+            """,
+            [executable],
+        )
+        return {"status": "passed", **result}
+
     def verify(self):
+        return self.run_verifier_container(
+            'mkdir /tmp/project && cp -R /work/. /tmp/project/ && cd /tmp/project || exit 125; exec "$@"',
+            self.verification, mount_workspace=True,
+        )
+
+    def run_verifier_container(self, script, command_args, *, mount_workspace=False):
         if not self.image:
-            raise ValueError("Configure a trusted verification image with --image")
+            raise VerificationEnvironmentError("Configure a trusted verification image with --image")
         user = f"{os.getuid()}:{os.getgid()}" if hasattr(os, "getuid") else "65532:65532"
         args = [
             "docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "--user", user,
             "--pids-limit", "256", "--memory", "4g", "--read-only", "--tmpfs", "/tmp:rw",
-            "--env", "HOME=/tmp", "--mount", f"type=bind,src={self.path},dst=/work,readonly",
-            "--workdir", "/tmp", "--entrypoint", "/bin/sh", self.image, "-ec",
-            'mkdir /tmp/project && cp -R /work/. /tmp/project/ && cd /tmp/project && exec "$@"',
-            "relay-verify", *self.verification,
+            "--env", "HOME=/tmp", "--workdir", "/tmp", "--entrypoint", "/bin/sh",
         ]
-        run = subprocess.run(args, capture_output=True, timeout=180, encoding="utf-8", errors="replace")
-        return {"exitCode": run.returncode, "log": (run.stdout + run.stderr)[-MAX_TEXT:]}
+        if mount_workspace:
+            args.extend(["--mount", f"type=bind,src={self.path},dst=/work,readonly"])
+        args.extend([self.image, "-ec", script, "relay-verify", *command_args])
+        try:
+            run = subprocess.run(args, capture_output=True, timeout=180, encoding="utf-8", errors="replace")
+        except FileNotFoundError as error:
+            raise VerificationEnvironmentError("Docker executable not found on the host") from error
+        except subprocess.TimeoutExpired as error:
+            raise VerificationEnvironmentError(f"Verification timed out in {self.image} after 180s") from error
+        log = (run.stdout + run.stderr)[-MAX_TEXT:]
+        if run.returncode in (125, 126, 127) or (not mount_workspace and run.returncode != 0):
+            if not mount_workspace and "relay-verifier-missing" in run.stderr.splitlines():
+                log = log.replace("relay-verifier-missing", "").strip()
+                reason = f"'{command_args[0]}' is unavailable in {self.image}"
+            elif mount_workspace and run.returncode == 127:
+                reason = f"The verification command or a command it invokes is unavailable in {self.image}"
+            else:
+                reason = f"Could not run verification in {self.image} (exit {run.returncode})"
+            details = log.strip()[-1000:]
+            raise VerificationEnvironmentError(f"{reason}: {details}" if details else reason)
+        return {"exitCode": run.returncode, "log": log}
 
     def changes(self, base):
         return self.git("diff", "--cached", "--no-renames", "--name-only", "-z", base).strip("\x00").split("\x00")
@@ -411,7 +464,7 @@ def plan(agent, workspace, base, project, history, drafts, memory=None):
     return agent.run("planner", context(history[memory["through"]:], memory["summary"]), tools)
 
 
-def propose_execution(agent, workspace, base, ticket, image, earlier):
+def propose_execution(agent, workspace, base, ticket, image, earlier, unavailable=None):
     proposal = {}
 
     def submit(plan_json):
@@ -424,7 +477,8 @@ def propose_execution(agent, workspace, base, ticket, image, earlier):
     tools["propose_execution"] = (
         tool("propose_execution", "Submit execution settings for operator confirmation", "plan_json"), submit,
     )
-    agent.run("execution-plan", {"ticket": ticket, "imageOverride": image, "previousOwnerPlan": earlier},
+    agent.run("execution-plan", {"ticket": ticket, "imageOverride": image, "previousOwnerPlan": earlier,
+                                 "previousVerificationFailure": unavailable},
               tools, stop_after="propose_execution")
     if not proposal:
         raise ValueError("The agent supplied no valid execution proposal")
@@ -434,7 +488,23 @@ def propose_execution(agent, workspace, base, ticket, image, earlier):
 def implementation(agent, workspace, initial, project, ticket):
     owner = project["owners"][ticket["owner"]]
     all_tests = tuple(path for item in project["owners"].values() for path in item.get("tests", []))
-    context = {"ticket": ticket, "project": project.get("brief", ""), "moduleKnowledge": owner.get("knowledge", "")}
+    verification = workspace.verification_settings()
+    try:
+        preflight = workspace.preflight()
+    except VerificationEnvironmentError as error:
+        agent.event("verification", "preflight.failed", {**verification, "error": str(error)})
+        raise
+    agent.event("verification", "preflight.completed", {**verification, **preflight})
+    agent.terminal.status("Verification", f"{verification['image']} | preflight {preflight['status']}")
+    context = {"ticket": ticket, "project": project.get("brief", ""), "moduleKnowledge": owner.get("knowledge", ""),
+               "verification": {**verification, "preflight": preflight["status"]}}
+
+    def verify():
+        try:
+            return workspace.verify()
+        except VerificationEnvironmentError as error:
+            agent.event("verification", "environment.failed", {**verification, "error": str(error)})
+            raise
 
     def write(role, base, allowed, forbidden, feedback):
         tools = read_tools(workspace, initial)
@@ -442,7 +512,7 @@ def implementation(agent, workspace, initial, project, ticket):
             tool("apply_patch", "Apply a unified Git patch subject to the role path policy", "patch"),
             lambda patch: workspace.apply(patch, base, allowed, forbidden),
         )
-        tools["verify"] = (tool("verify", "Run the configured offline build"), workspace.verify)
+        tools["verify"] = (tool("verify", "Run the exact verification command from context.verification in the approved image"), verify)
         report = agent.run(role, {**context, "allowedPaths": allowed, "feedback": feedback}, tools)
         workspace.gate(base, allowed, forbidden)
         if not any(workspace.changes(base)):
@@ -473,7 +543,7 @@ def implementation(agent, workspace, initial, project, ticket):
         return verdict
 
     def check_build():
-        result = workspace.verify()
+        result = verify()
         agent.event("verification", "build.completed", result)
         if result["exitCode"] != 0:
             raise ValueError("Build verification failed. See the trace.")
@@ -588,12 +658,13 @@ def main():
         def select_execution(ticket):
             key = ticket["id"]
             cached = execution_plans.get(key)
-            if cached and cached.get("ticket") == ticket and cached.get("base") == base:
+            if cached and cached.get("ticket") == ticket and cached.get("base") == base and not cached.get("verificationFailure"):
                 proposal = validated_execution_plan(cached["settings"], ticket, args.image)
             else:
                 earlier = next((entry["settings"] for entry in reversed(list(execution_plans.values()))
                                 if entry["ticket"].get("owner") == ticket["owner"]), None)
-                proposal = propose_execution(agent, workspace, base, ticket, args.image, earlier)
+                failure = cached.get("verificationFailure") if cached else None
+                proposal = propose_execution(agent, workspace, base, ticket, args.image, earlier, failure)
             agent.terminal.sections(f"Execution proposal · {key}", [
                 ("Write access", [("Implementation", "\n".join(proposal["implementation"])),
                                   ("Tests", "\n".join(proposal["tests"]) or "None")]),
@@ -625,7 +696,13 @@ def main():
             if ticket.get("owner") not in current_project["owners"]:
                 raise ValueError("Ticket owner is missing from the project configuration")
             workspace.git("reset", "--hard", base)
-            commit = implementation(agent, current_workspace, base, current_project, ticket)
+            try:
+                commit = implementation(agent, current_workspace, base, current_project, ticket)
+            except VerificationEnvironmentError as error:
+                if project is None:
+                    execution_plans[ticket["id"]]["verificationFailure"] = str(error)
+                    save_state()
+                raise
             ref = f"refs/relay/harness/{uuid.uuid4().hex}"
             workspace.git("push", "--", str(repository), f"{commit}:{ref}")
             result = {"artifact": {"baseCommit": base, "commit": commit}, "ref": ref, "ticket": ticket["id"]}

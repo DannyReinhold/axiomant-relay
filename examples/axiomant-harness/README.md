@@ -41,6 +41,16 @@ pass `--project` and `--image`. A project file can omit `brief` and supply only
 an `owners` map and a `verificationCommand` argument array. Existing project
 files and `--ticket` runs continue to use their configured execution settings.
 
+Before any implementation role starts, the harness checks that the approved
+verifier executable is available in the approved image. A repository-relative
+verifier is checked at execution time because the ticket may create it.
+The test and implementation roles receive the exact image and command.
+An expected test assertion failure remains a test result. An unavailable
+executable or container startup failure stops implementation as a tooling issue.
+In an open session, rerun `/approve ID` to propose corrected settings for the
+same draft. An explicit `--image` still takes precedence.
+
+
 ## Run the Vernac lending desk example
 
 Passing [project.json](project.json) explicitly loads the example brief and its
