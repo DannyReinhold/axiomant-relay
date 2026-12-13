@@ -15,9 +15,10 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import uuid
 
+from chat_input import ChatInput
 from model_stream import ModelError, ModelOutputLimit, Progress, check_finish_reason, read_stream
 from context_budget import ContextBudget, compact_history, dump
-from terminal import Terminal
+from terminal import Terminal, clean
 
 
 PROMPTS = json.loads(Path(__file__).with_name("workflows.json").read_text(encoding="utf-8"))
@@ -25,6 +26,38 @@ MAX_TEXT = 24000
 DEFAULT_RESPONSE_RESERVE = 4096
 LEGACY_VERIFICATION = ["mvn", "-o", "-B", "-Dmaven.repo.local=/opt/maven-repository", "verify"]
 CONSULTATIONS = {"consult_ux": "ux", "consult_security": "security", "inspect_code": "code-analysis"}
+
+
+CHAT_HELP = """Chat commands
+  /tickets       List tickets and their status
+  /show ID       Show one ticket with its full specification
+  /drafts        Show all stored drafts as JSON
+  /status        Show session and execution settings
+  /approve ID    Run implementation for an executable draft
+  /retry         Retry the last failed planning request
+  /help          Show these commands
+  /quit          Exit and keep the session"""
+
+
+def ticket_status(ticket, approved):
+    if ticket["id"] in approved:
+        return "implemented"
+    if set(ticket.get("dependsOn") or []) - approved:
+        return "blocked"
+    return "draft"
+
+
+def print_tickets(drafts, approved, terminal):
+    if not drafts:
+        print("No tickets saved.")
+        return
+    for key, ticket in drafts.items():
+        state = ticket_status(ticket, approved)
+        details = f"{state} | {ticket.get('owner', '-')} | {ticket.get('title', '-')}"
+        blocked_by = sorted(set(ticket.get("dependsOn") or []) - approved)
+        if state == "blocked":
+            details += f" | waiting for {', '.join(blocked_by)}"
+        terminal.status(key, details)
 
 
 def command(args, *, data=None, timeout=30):
@@ -522,38 +555,73 @@ def main():
             print("Open planning session. Describe what you want to build. Execution requires --project and --image.")
         else:
             print(f"Project: {args.project}. Allowed owners: {', '.join(project['owners'])}")
-        print("/drafts lists drafts, /approve ID runs implementation, /retry retries a failed turn, /quit exits.")
-        print("Session state (drafts, history, approved tickets, base commit) is saved to state.json; "
-              "restart with the same --out to resume.")
+        chat = ChatInput()
+        mode = "Enter adds a line; Esc then Enter or F2 sends." if chat.editor else "Enter sends; /compose opens multiline input."
+        print(f"{mode} /help lists local commands.", flush=True)
+        print("Session state is saved to state.json. Restart with the same --out to resume.")
         while True:
             try:
-                line = input("You> ").strip()
+                line = chat.read()
             except EOFError:
                 break
-            if line == "/quit":
-                break
-            if line == "/drafts":
-                print(json.dumps(drafts, indent=2, ensure_ascii=False))
-                continue
-            if line.startswith("/approve "):
-                key = line.split(maxsplit=1)[1]
-                try:
-                    ticket = drafts[key]
-                    if key in approved or not set(ticket.get("dependsOn", [])) <= approved:
-                        raise ValueError("Ticket already completed or dependencies are missing")
-                    execute(ticket)
-                except (KeyError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
-                    workspace.git("reset", "--hard", base)
-                    agent.event("harness", "implementation.failed", str(error))
-                    print(f"Implementation failed: {error}")
+            except KeyboardInterrupt:
+                print("Input cancelled.")
                 continue
             if not line:
                 continue
-            if line == "/retry":
-                if failed_turn is None:
-                    print("There is no failed planning turn to retry.")
+            if line.startswith("/"):
+                action, *arguments = line.split()
+                commands_with_id = {"/approve", "/show"}
+                commands_without_arguments = {"/help", "/tickets", "/drafts", "/status", "/retry", "/quit"}
+                if action not in commands_with_id | commands_without_arguments:
+                    print("Unknown command. Use /help.")
                     continue
-                line = failed_turn
+                if action in commands_with_id and len(arguments) != 1:
+                    print(f"Usage: {action} ID. Use /tickets to see ticket IDs.")
+                    continue
+                if action in commands_without_arguments and arguments:
+                    print(f"Usage: {action}")
+                    continue
+                if action == "/quit":
+                    break
+                if action == "/help":
+                    print(CHAT_HELP)
+                elif action == "/tickets":
+                    print_tickets(drafts, approved, agent.terminal)
+                elif action == "/drafts":
+                    print(json.dumps(drafts, indent=2, ensure_ascii=False))
+                elif action == "/status":
+                    print(f"Mode: {'planning and execution' if project and args.image else 'planning only'}\n"
+                          f"Project: {args.project or '(open planning)'}\nBase: {base}\n"
+                          f"Tickets: {len(drafts)} saved, {len(approved)} implemented\n"
+                          f"Retry pending: {'yes' if failed_turn else 'no'}\n"
+                          f"Session: {state_file}\nTrace: {agent.trace}")
+                elif action in commands_with_id:
+                    key = arguments[0]
+                    ticket = drafts.get(key)
+                    if ticket is None:
+                        print("Unknown ticket. Use /tickets to see ticket IDs.")
+                    elif action == "/show":
+                        state = ticket_status(ticket, approved)
+                        print(f"{clean(key)} | {state}")
+                        print(json.dumps(ticket, indent=2, ensure_ascii=False))
+                    elif ticket_status(ticket, approved) != "draft":
+                        print(f"Ticket {key} is {ticket_status(ticket, approved)}. Use /show {key} for details.")
+                    else:
+                        try:
+                            execute(ticket)
+                        except (KeyError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+                            workspace.git("reset", "--hard", base)
+                            agent.event("harness", "implementation.failed", str(error))
+                            print(f"Implementation failed: {error}")
+                elif action == "/retry":
+                    if failed_turn is not None:
+                        line = failed_turn
+                    else:
+                        print("There is no failed planning turn to retry.")
+                        continue
+                if action != "/retry":
+                    continue
             operator = {"role": "operator", "text": line}
             try:
                 answer = plan(agent, workspace, base, project, [*history, operator], drafts, memory)

@@ -65,12 +65,23 @@ configuration for the prototype.
 
 ### Terminal display
 
-For a styled interactive view, install the optional Rich dependency with the
+For styled output and multiline editing, install the optional terminal dependencies with the
 same Python interpreter that runs the harness:
 
 ```sh
 python -m pip install -r examples/axiomant-harness/requirements.txt
 ```
+
+In an interactive terminal, Enter and Shift+Enter add a line. To submit, use
+F2 or press Escape and then Enter. This also covers terminals that send the
+same input for Enter and Shift+Enter. With plain line input, use `/compose`,
+then type `/send` on its own line to submit or `/cancel` to discard.
+
+Use `/tickets` for the ticket list with draft, blocked and implemented statuses,
+`/show ID` for one complete ticket, and `/status` for the session settings.
+`/drafts` still prints all drafts as JSON. Use `/approve ID` to execute a draft
+or `/help` for the command list.
+
 
 Responses render as live Markdown, with a separate subdued panel for
 provider-supplied thinking. Tool calls show compact argument and result previews,
