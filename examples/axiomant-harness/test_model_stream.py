@@ -1,0 +1,49 @@
+import contextlib
+import io
+import json
+import unittest
+
+from model_stream import ModelError, Progress, read_stream
+
+
+def events(*items):
+    return [line for item in items for line in
+            (b"data: " + json.dumps(item).encode() + b"\r\n", b"\r\n")]
+
+
+def delta(fields, finish=None):
+    return {"choices": [{"delta": fields, "finish_reason": finish}]}
+
+
+class StreamingTest(unittest.TestCase):
+    def test_streams_reasoning_and_reassembles_tool_call(self):
+        chunks = events(
+            delta({"reasoning": "Looking"}),
+            delta({"reasoning_content": " now"}),
+            delta({"tool_calls": [{"index": 0, "id": "tool-id", "function": {
+                "name": "consult_", "arguments": '{"question":'}}]}),
+            delta({"tool_calls": [{"index": 0, "function": {
+                "name": "ux", "arguments": '"Scope?"}'}}]}, "tool_calls"),
+            {"choices": [], "usage": {"completion_tokens": 12}},
+        )
+        output = io.StringIO()
+        first = []
+        with contextlib.redirect_stdout(output), Progress("planner #1", 10, True, first.append) as progress:
+            message, usage = read_stream(chunks, progress)
+        self.assertIn("thinking: Looking now", output.getvalue())
+        self.assertEqual(len(first), 1)
+        self.assertEqual(usage, {"completion_tokens": 12})
+        self.assertEqual(message["tool_calls"], [{
+            "id": "tool-id", "type": "function",
+            "function": {"name": "consult_ux", "arguments": '{"question":"Scope?"}'},
+        }])
+
+    def test_incomplete_stream_never_yields_tool_calls(self):
+        chunks = events(delta({"tool_calls": [{"index": 0, "id": "partial"}]}))
+        with contextlib.redirect_stdout(io.StringIO()), Progress("planner #1", 10, True, lambda _: None) as progress:
+            with self.assertRaisesRegex(ModelError, "closed before"):
+                read_stream(chunks, progress)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2,14 +2,20 @@
 """Run the Axiomant planning chat and implementation workflow locally."""
 
 import argparse
+from datetime import datetime, timezone
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import tempfile
+import time
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import uuid
+
+from model_stream import ModelError, Progress, read_stream
 
 
 PROMPTS = json.loads(Path(__file__).with_name("workflows.json").read_text(encoding="utf-8"))
@@ -84,46 +90,120 @@ def tool(name, description, *parameters):
 
 
 class Agent:
-    def __init__(self, model, trace):
+    def __init__(self, model, trace, *, timeout=180, stream=True, show_reasoning=True):
         self.model = model
         self.trace = trace
         self.endpoint = os.environ["RELAY_MODEL_ENDPOINT"]
         self.key = os.getenv("RELAY_MODEL_KEY")
+        self.timeout = timeout
+        self.stream = stream
+        self.show_reasoning = show_reasoning
 
     def event(self, role, kind, value):
         with self.trace.open("a", encoding="utf-8") as log:
-            print(json.dumps({"role": role, "kind": kind, "value": value}, ensure_ascii=False), file=log)
+            print(json.dumps({"time": datetime.now(timezone.utc).isoformat(),
+                              "role": role, "kind": kind, "value": value}, ensure_ascii=False), file=log)
+
+    def request(self, role, turn, body):
+        label = f"{role} #{turn}"
+        call_id = uuid.uuid4().hex
+        headers = {"Content-Type": "application/json"}
+        if self.key:
+            headers["Authorization"] = f"Bearer {self.key}"
+        if self.stream:
+            body["stream"] = True
+            headers["Accept"] = "text/event-stream, application/json"
+        self.event(role, "model.requested", {**body, "callId": call_id})
+        request = Request(self.endpoint, json.dumps(body).encode(), headers)
+        started = time.monotonic()
+
+        def trace_phase(kind, **details):
+            self.event(role, kind, {"callId": call_id, **details})
+
+        progress = Progress(label, 10, self.show_reasoning,
+                            lambda elapsed: trace_phase("model.first_output", elapsedSeconds=elapsed))
+        try:
+            with progress, urlopen(request, timeout=self.timeout) as response:
+                elapsed = round(time.monotonic() - started, 3)
+                trace_phase("model.headers", elapsedSeconds=elapsed, status=response.status)
+                progress.activity("response headers received; waiting for model output")
+                print(f"[{label}] response headers after {elapsed:.1f}s", flush=True)
+                if response.headers.get_content_type() == "text/event-stream":
+                    message, usage = read_stream(response, progress)
+                else:
+                    result = json.load(response)
+                    choice = result["choices"][0]
+                    if choice.get("finish_reason") in ("length", "content_filter"):
+                        raise ModelError(f"Provider stopped the model turn: {choice['finish_reason']}")
+                    message = choice["message"]
+                    if not isinstance(message, dict):
+                        raise ModelError("Provider returned an invalid assistant message")
+                    usage = result.get("usage")
+                    for key in ("reasoning_content", "content"):
+                        fragment = message.get(key)
+                        if key == "reasoning_content" and not fragment:
+                            fragment = message.get("reasoning")
+                        if isinstance(fragment, str) and fragment:
+                            progress.delta(key, fragment)
+                    if message.get("tool_calls"):
+                        progress.activity("received tool calls", output=True)
+        except (OSError, HTTPException, ValueError, KeyError, IndexError, TypeError, ModelError) as error:
+            elapsed = round(time.monotonic() - started, 3)
+            if isinstance(error, TimeoutError) or (
+                isinstance(error, URLError) and isinstance(error.reason, TimeoutError)
+            ):
+                reason = f"timed out (socket timeout {self.timeout}s)"
+            elif isinstance(error, HTTPError):
+                reason = f"HTTP {error.code}" + ("; try --no-stream if streaming is unsupported" if self.stream else "")
+            elif isinstance(error, ModelError):
+                reason = str(error)
+            else:
+                reason = type(error).__name__
+            trace_phase("model.failed", elapsedSeconds=elapsed, phase=progress.phase, reason=reason)
+            raise ModelError(f"{label} {reason} after {elapsed:.1f}s ({progress.phase})") from error
+
+        if not message.get("reasoning_content") and isinstance(message.get("reasoning"), str):
+            message["reasoning_content"] = message["reasoning"]
+        visible = {key: message[key] for key in ("content", "tool_calls", "reasoning_content") if key in message}
+        elapsed = round(time.monotonic() - started, 3)
+        trace_phase("model.responded", message=visible, usage=usage, elapsedSeconds=elapsed)
+        tokens = ", ".join(f"{key}={value}" for key, value in (usage or {}).items() if key.endswith("_tokens"))
+        summary = f", {tokens}" if tokens else ""
+        print(f"[{label}] completed in {elapsed:.1f}s{summary}", flush=True)
+        return visible
 
     def run(self, role, context, tools):
         prompt = PROMPTS["planning"].get(role) or PROMPTS["implementation"][role]
         messages = [{"role": "system", "content": prompt}, {"role": "user", "content": json.dumps(context)}]
-        for _ in range(16):
+        for turn in range(1, 17):
             body = {"model": self.model, "messages": messages}
             if tools:
                 body["tools"] = [definition for definition, _ in tools.values()]
-            headers = {"Content-Type": "application/json"}
-            if self.key:
-                headers["Authorization"] = f"Bearer {self.key}"
-            self.event(role, "model.requested", body)
-            request = Request(self.endpoint, json.dumps(body).encode(), headers)
-            with urlopen(request, timeout=180) as response:
-                result = json.load(response)
-            message = result["choices"][0]["message"]
-            visible = {key: message[key] for key in ("content", "tool_calls", "reasoning_content") if key in message}
-            messages.append({"role": "assistant", **visible})
-            self.event(role, "model.responded", {"message": visible, "usage": result.get("usage")})
+            message = self.request(role, turn, body)
+            messages.append({"role": "assistant", **message})
             if not message.get("tool_calls"):
                 return message.get("content") or ""
             for call in message["tool_calls"]:
                 name = call["function"]["name"]
+                tool_id = call["id"]
                 self.event(role, "tool.proposed", call)
+                if name in tools:
+                    print(f"[{role} #{turn}] calling {name}", flush=True)
+                tool_started = time.monotonic()
+                failed = False
                 try:
                     output = tools[name][1](**json.loads(call["function"]["arguments"]))
-                except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as error:
+                except (KeyError, TypeError, ValueError, OSError, ModelError, subprocess.SubprocessError) as error:
                     output = {"error": str(error)}
-                self.event(role, "tool.result", {"name": name, "result": output})
-                messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(output)})
-        raise RuntimeError(f"{role} exhausted its model call budget")
+                    failed = True
+                duration = round(time.monotonic() - tool_started, 3)
+                self.event(role, "tool.result", {"name": name, "toolCallId": tool_id, "result": output,
+                                                 "elapsedSeconds": duration, "failed": failed})
+                status = "failed" if failed else "completed"
+                display_name = name if name in tools else "unknown tool"
+                print(f"[{role} #{turn}] {display_name} {status} in {duration:.1f}s", flush=True)
+                messages.append({"role": "tool", "tool_call_id": tool_id, "content": json.dumps(output)})
+        raise ModelError(f"{role} exhausted its model call budget")
 
 
 def read_tools(workspace, base):
@@ -142,12 +222,19 @@ def read_tools(workspace, base):
 
 def plan(agent, workspace, base, project, history, drafts):
     tools = {}
+    unavailable = set()
     for name in ("ux", "security", "code-analysis"):
         worker = name
 
         def consult(question, worker=worker):
+            if worker in unavailable:
+                raise ModelError(f"{worker} is unavailable for this planning turn")
             context = {"question": question, "conversation": history, "project": project}
-            return agent.run(worker, context, read_tools(workspace, base) if worker == "code-analysis" else {})
+            try:
+                return agent.run(worker, context, read_tools(workspace, base) if worker == "code-analysis" else {})
+            except ModelError:
+                unavailable.add(worker)
+                raise
 
         name = "inspect_code" if name == "code-analysis" else f"consult_{name}"
         tools[name] = (tool(name, f"Ask the {worker} expert", "question"), consult)
@@ -259,13 +346,21 @@ def main():
     parser.add_argument("--image", help="trusted JDK 25 and Maven image with cached Vernac dependencies")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--ticket", type=Path, help="run one already approved ticket without chat")
+    parser.add_argument("--local", action="store_true", help="use a 600-second model timeout for local inference")
+    parser.add_argument("--model-timeout", type=int, help="override the model socket timeout in seconds")
+    parser.add_argument("--no-stream", action="store_true", help="use JSON responses with endpoints without SSE support")
+    parser.add_argument("--hide-reasoning", action="store_true", help="hide provider reasoning in the terminal")
     args = parser.parse_args()
+    if args.model_timeout is not None and args.model_timeout <= 0:
+        parser.error("--model-timeout must be positive")
     project = json.loads(args.project.read_text(encoding="utf-8"))
     repository = args.repository.resolve(strict=True)
     if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", args.base):
         parser.error("--base requires a full commit ID")
     args.out.mkdir(parents=True)
-    agent = Agent(args.model, args.out / "trace.jsonl")
+    timeout = args.model_timeout or (600 if args.local else 180)
+    agent = Agent(args.model, args.out / "trace.jsonl", timeout=timeout,
+                  stream=not args.no_stream, show_reasoning=not args.hide_reasoning)
     base = args.base
     history = []
     drafts = {}
@@ -293,7 +388,9 @@ def main():
         if args.ticket:
             execute(json.loads(args.ticket.read_text(encoding="utf-8")))
             return
-        print("Planner chat. /drafts lists drafts, /approve ID runs implementation, /quit exits.")
+        print(f"Planner chat. Model socket timeout: {timeout}s. Trace: {agent.trace}", flush=True)
+        print("/drafts lists drafts, /approve ID runs implementation, /retry retries a failed turn, /quit exits.")
+        failed_turn = None
         while True:
             try:
                 line = input("You> ").strip()
@@ -316,11 +413,24 @@ def main():
                     agent.event("harness", "implementation.failed", str(error))
                     print(f"Implementation failed: {error}")
                 continue
-            if line:
-                history.append({"role": "operator", "text": line})
-                answer = plan(agent, workspace, base, project, history, drafts)
-                history.append({"role": "planner", "text": answer})
-                print(f"Planner> {answer}")
+            if not line:
+                continue
+            if line == "/retry":
+                if failed_turn is None:
+                    print("There is no failed planning turn to retry.")
+                    continue
+                line = failed_turn
+            operator = {"role": "operator", "text": line}
+            try:
+                answer = plan(agent, workspace, base, project, [*history, operator], drafts)
+            except ModelError as error:
+                failed_turn = line
+                agent.event("harness", "planning.failed", str(error))
+                print(f"Planning interrupted: {error}. Drafts are still available. Use /retry or enter a new request.",
+                      flush=True)
+                continue
+            history.extend((operator, {"role": "planner", "text": answer}))
+            failed_turn = None
 
 
 if __name__ == "__main__":
