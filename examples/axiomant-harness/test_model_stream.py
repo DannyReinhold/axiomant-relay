@@ -3,7 +3,7 @@ import io
 import json
 import unittest
 
-from model_stream import ModelError, Progress, read_stream
+from model_stream import ModelError, ModelOutputLimit, Progress, read_stream
 from terminal import Terminal
 
 
@@ -38,6 +38,13 @@ class StreamingTest(unittest.TestCase):
             "id": "tool-id", "type": "function",
             "function": {"name": "consult_ux", "arguments": '{"question":"Scope?"}'},
         }])
+
+    def test_length_stop_does_not_return_partial_tool_call(self):
+        chunks = events(delta({"tool_calls": [{"index": 0, "id": "draft", "function": {
+            "name": "draft_ticket", "arguments": '{"ticket_json":'}}]}, "length"))
+        with contextlib.redirect_stdout(io.StringIO()), Progress("planner #1", 10, True, lambda _: None) as progress:
+            with self.assertRaises(ModelOutputLimit):
+                read_stream(chunks, progress)
 
     def test_incomplete_stream_never_yields_tool_calls(self):
         chunks = events(delta({"tool_calls": [{"index": 0, "id": "partial"}]}))

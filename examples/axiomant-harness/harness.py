@@ -15,13 +15,14 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import uuid
 
-from model_stream import ModelError, Progress, read_stream
+from model_stream import ModelError, ModelOutputLimit, Progress, check_finish_reason, read_stream
 from context_budget import ContextBudget, compact_history, dump
 from terminal import Terminal
 
 
 PROMPTS = json.loads(Path(__file__).with_name("workflows.json").read_text(encoding="utf-8"))
 MAX_TEXT = 24000
+DEFAULT_RESPONSE_RESERVE = 4096
 LEGACY_VERIFICATION = ["mvn", "-o", "-B", "-Dmaven.repo.local=/opt/maven-repository", "verify"]
 CONSULTATIONS = {"consult_ux": "ux", "consult_security": "security", "inspect_code": "code-analysis"}
 
@@ -106,7 +107,7 @@ class Agent:
         self.stream_usage = stream_usage
         self.show_reasoning = show_reasoning
         self.terminal = Terminal(plain=plain)
-        self.budget = budget if budget is not None else ContextBudget(16384, 2048)
+        self.budget = budget if budget is not None else ContextBudget(16384, DEFAULT_RESPONSE_RESERVE)
 
     def event(self, role, kind, value):
         with self.trace.open("a", encoding="utf-8") as log:
@@ -150,8 +151,7 @@ class Agent:
                 else:
                     result = json.load(response)
                     choice = result["choices"][0]
-                    if choice.get("finish_reason") in ("length", "content_filter"):
-                        raise ModelError(f"Provider stopped the model turn: {choice['finish_reason']}")
+                    check_finish_reason(choice.get("finish_reason"))
                     message = choice["message"]
                     if not isinstance(message, dict):
                         raise ModelError("Provider returned an invalid assistant message")
@@ -173,6 +173,10 @@ class Agent:
                 reason = f"timed out (socket timeout {self.timeout}s)"
             elif isinstance(error, HTTPError):
                 reason = f"HTTP {error.code}" + ("; try --no-stream if streaming is unsupported" if self.stream else "")
+            elif isinstance(error, ModelOutputLimit):
+                reason = (f"{error} (requested output limit: {body['max_tokens']} tokens). "
+                          "Ask for a shorter draft or increase --response-reserve for regular model turns. "
+                          "The server can impose its own limit")
             elif isinstance(error, ModelError):
                 reason = str(error)
             else:
@@ -437,7 +441,8 @@ def main():
     parser.add_argument("--plain", action="store_true", help="disable styled terminal output")
     parser.add_argument("--stream-usage", action="store_true", help="request provider token counts in SSE streams")
     parser.add_argument("--context-window", type=int, default=16384, help="effective provider context window in tokens")
-    parser.add_argument("--response-reserve", type=int, default=2048, help="tokens reserved and allowed for each response")
+    parser.add_argument("--response-reserve", type=int, default=DEFAULT_RESPONSE_RESERVE,
+                        help="tokens reserved and allowed for each response (default: %(default)s)")
     args = parser.parse_args()
     if args.response_reserve < 1 or args.context_window - args.response_reserve < 1024:
         parser.error("--context-window must leave at least 1024 input tokens after --response-reserve")
@@ -472,11 +477,13 @@ def main():
     drafts = state.get("drafts", {})
     memory = state.get("contextMemory", {"through": 0, "summary": ""})
     approved = set(state.get("approved", []))
+    failed_turn = state.get("failedTurn")
 
     def save_state():
         pending = state_file.with_suffix(".tmp")
         pending.write_text(json.dumps({"base": base, "history": history, "drafts": drafts,
-                                       "approved": sorted(approved), "contextMemory": memory}, indent=2, ensure_ascii=False) + "\n",
+                                       "approved": sorted(approved), "contextMemory": memory,
+                                       "failedTurn": failed_turn}, indent=2, ensure_ascii=False) + "\n",
                            encoding="utf-8")
         pending.replace(state_file)
 
@@ -509,13 +516,15 @@ def main():
         if args.ticket:
             execute(json.loads(args.ticket.read_text(encoding="utf-8")))
             return
-        print(f"Planner chat. Model socket timeout: {timeout}s. Trace: {agent.trace}", flush=True)
+        print(f"Planner chat. Model socket timeout: {timeout}s. "
+              f"Response limit: {args.response_reserve} tokens. Trace: {agent.trace}", flush=True)
         if project is None:
             print("Open planning session. Describe what you want to build. Execution requires --project and --image.")
+        else:
+            print(f"Project: {args.project}. Allowed owners: {', '.join(project['owners'])}")
         print("/drafts lists drafts, /approve ID runs implementation, /retry retries a failed turn, /quit exits.")
         print("Session state (drafts, history, approved tickets, base commit) is saved to state.json; "
               "restart with the same --out to resume.")
-        failed_turn = None
         while True:
             try:
                 line = input("You> ").strip()
@@ -552,7 +561,8 @@ def main():
                 failed_turn = line
                 save_state()
                 agent.event("harness", "planning.failed", str(error))
-                print(f"Planning interrupted: {error}. Drafts are still available. Use /retry or enter a new request.",
+                draft_status = f"{len(drafts)} saved draft(s) available." if drafts else "No drafts saved."
+                print(f"Planning interrupted: {error}. {draft_status} Use /retry or enter a new request.",
                       flush=True)
                 continue
             history.extend((operator, {"role": "planner", "text": answer}))

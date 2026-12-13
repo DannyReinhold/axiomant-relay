@@ -12,6 +12,17 @@ class ModelError(RuntimeError):
     """The provider did not return a usable model turn."""
 
 
+class ModelOutputLimit(ModelError):
+    """The provider truncated a model response."""
+
+
+def check_finish_reason(reason):
+    if reason == "length":
+        raise ModelOutputLimit("Provider returned finish_reason=length")
+    if reason == "content_filter":
+        raise ModelError("Provider stopped the model turn: content_filter")
+
+
 def sse_events(response):
     data = []
     for line in response:
@@ -61,8 +72,7 @@ def read_stream(response, progress):
                 if key in call["function"] and value:
                     call["function"][key] += value
         finish = choice.get("finish_reason")
-        if finish in ("length", "content_filter"):
-            raise ModelError(f"Provider stopped the model turn: {finish}")
+        check_finish_reason(finish)
         finished = finished or finish is not None
     if not finished:
         raise ModelError("Model stream closed before the provider completed the turn")

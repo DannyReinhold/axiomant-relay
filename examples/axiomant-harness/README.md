@@ -95,7 +95,7 @@ trace when reported or calculable.
 ### Context management
 
 Set `--context-window` to the effective context size configured at the model
-server. The harness defaults to 16,384 tokens, with 2,048 reserved and allowed
+server. The harness defaults to 16,384 tokens, with 4,096 reserved and allowed
 for each response. Adjust the reservation with `--response-reserve`. For
 example, use `--context-window 32768 --response-reserve 4096` if the server
 actually accepts a 32k context. The harness does not infer a provider limit
@@ -138,7 +138,9 @@ provider. The planner calls specialists when their findings affect the ticket.
 Specialist failures are returned to the planner, and a failed specialist is
 skipped for the rest of that planning turn. A planner failure leaves the chat
 open and keeps drafts already saved in that session. Use `/retry` to submit the
-failed operator request again with the current drafts.
+failed operator request again with the current drafts, including after a restart
+with the same output directory. With `finish_reason=length`, unfinished tool
+calls are discarded. Shorten the request or increase `--response-reserve`.
 
 
 Implementation proceeds through Test Engineer, Test Reviewer, Coder and
