@@ -29,11 +29,10 @@ DEFAULT_RESPONSE_RESERVE = 4096
 THINKING_LEVELS = ("none", "low", "medium", "high", "provider")
 WRITER_ROLES = {"bootstrap", "test-engineer", "coder"}
 SHORT_PATCH_RETRY = (
-    "The provider cut off your last response before any tool from that response ran. "
-    "Earlier successful tool calls and staged changes are still present. "
-    "Continue from that state. Keep reasoning brief and call apply_patch immediately "
-    "with one small, complete change. Use additional tool turns for the remaining work. "
-    "After verification, give a short report."
+    "The provider cut off the last response before any of its tools ran. Keep earlier staged changes. "
+    "Call apply_patch now with one small, complete change of up to 1800 UTF-8 bytes. "
+    "Create a minimal scaffold or change one existing section, then continue in later tool turns. "
+    "For reversible details choose a reasonable default that satisfies the ticket. Do not write a preamble."
 )
 LEGACY_VERIFICATION = ["mvn", "-o", "-B", "-Dmaven.repo.local=/opt/maven-repository", "verify"]
 CONSULTATIONS = {"consult_ux": "ux", "consult_security": "security", "inspect_code": "code-analysis",
@@ -369,11 +368,11 @@ class Agent:
         messages = self.messages(role, context)
         definitions = [definition for definition, _ in tools.values()]
         short_patch_retries = 0
-        recovering_append = False
-        append_recovery = role == "test-engineer" and "append_test" in tools
+        recovering_writer = False
+        recovery_tool = "append_test" if role == "test-engineer" and "append_test" in tools else "apply_patch"
         for turn in range(1, 17):
-            active_tools = {"append_test": tools["append_test"]} if recovering_append else tools
-            active_definitions = [tools["append_test"][0]] if recovering_append else definitions
+            active_tools = {recovery_tool: tools[recovery_tool]} if recovering_writer else tools
+            active_definitions = [tools[recovery_tool][0]] if recovering_writer else definitions
             selected = self.budget.tool_context(messages, active_definitions)
             if selected is not messages:
                 self.event(role, "context.compacted", {"turn": turn,
@@ -383,21 +382,20 @@ class Agent:
             body = {"model": self.model, "messages": selected}
             if active_definitions:
                 body["tools"] = active_definitions
-            if recovering_append:
-                body["tool_choice"] = {"type": "function", "function": {"name": "append_test"}}
+            if recovering_writer:
+                body["tool_choice"] = {"type": "function", "function": {"name": recovery_tool}}
                 if self.thinking_level != "provider":
                     body["reasoning_effort"] = "none"
             try:
                 message = self.request(role, turn, body)
             except ModelOutputLimit:
-                limit = 3 if append_recovery else 1
-                if (recovering_append or short_patch_retries >= limit or role not in WRITER_ROLES
+                if (recovering_writer or short_patch_retries >= 3 or role not in WRITER_ROLES
                         or "apply_patch" not in tools or turn == 16):
                     raise
                 short_patch_retries += 1
-                recovering_append = append_recovery
+                recovering_writer = True
                 guidance = SHORT_PATCH_RETRY
-                if append_recovery:
+                if recovery_tool == "append_test":
                     guidance = (
                         "The last response was cut off before any of its tools ran. Keep earlier changes. "
                         "Use append_test for exactly one small complete test or helper, at most 1200 UTF-8 bytes. "
@@ -406,24 +404,24 @@ class Agent:
                 if short_patch_retries == 1:
                     messages[0] = {**messages[0], "content": messages[0]["content"] + "\n\n" + guidance}
                 self.event(role, "model.retry_short_patch", {"afterTurn": turn, "recovery": short_patch_retries,
-                                                             "forcedTool": "append_test" if append_recovery else None})
-                retry = "Retrying with one append_test call." if append_recovery else "Retrying once with a smaller patch."
-                self.terminal.status(role, f"Output cut off. {retry}")
+                                                             "forcedTool": recovery_tool})
+                self.terminal.status(role, f"Output cut off. Retrying with one small {recovery_tool} call.")
                 continue
             except ModelError as error:
                 cause = error.__cause__
-                if not recovering_append or not isinstance(cause, HTTPError) or cause.code not in (400, 422):
+                if not recovering_writer or not isinstance(cause, HTTPError) or cause.code not in (400, 422):
                     raise
                 # Some compatible endpoints reject named tool choice or disabled thinking.
                 fallback = {key: value for key, value in body.items()
                             if key not in ("tool_choice", "reasoning_effort")}
                 self.event(role, "model.recovery_provider_fallback", {"turn": turn})
                 message = self.request(role, turn, fallback)
-            if recovering_append:
+            bounded_recovery = recovering_writer
+            if bounded_recovery:
                 calls = message.get("tool_calls") or []
-                if len(calls) != 1 or calls[0]["function"]["name"] != "append_test":
-                    raise ModelError("The provider did not return the required single append_test recovery call.")
-                recovering_append = False
+                if len(calls) != 1 or calls[0]["function"]["name"] != recovery_tool:
+                    raise ModelError(f"The provider did not return the required single {recovery_tool} recovery call.")
+                recovering_writer = False
             messages.append({"role": "assistant", **message})
             if not message.get("tool_calls"):
                 return message.get("content") or ""
@@ -445,6 +443,10 @@ class Agent:
                 try:
                     if not isinstance(arguments, dict):
                         raise ValueError("Expected tool arguments as a JSON object")
+                    if bounded_recovery and name == "apply_patch":
+                        patch = arguments.get("patch")
+                        if not isinstance(patch, str) or len(patch.encode("utf-8")) > 1800:
+                            raise ValueError("Recovery patch must be a complete diff of at most 1800 UTF-8 bytes")
                     output = active_tools[name][1](**arguments)
                 except (KeyError, TypeError, ValueError, OSError, ModelError, subprocess.SubprocessError) as error:
                     output = {"error": str(error)}

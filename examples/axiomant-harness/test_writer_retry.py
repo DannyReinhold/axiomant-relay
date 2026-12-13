@@ -22,12 +22,15 @@ class WriterRetryTest(unittest.TestCase):
         ), contextlib.redirect_stdout(io.StringIO()):
             agent = Agent("fixture", Path(directory) / "trace.jsonl", plain=True)
             sent_system_prompts = []
+            recoveries = []
             replies = iter([patch_call("one", "first"), ModelOutputLimit("length"),
                             patch_call("two", "second"), {"content": "done"}])
             patches = []
 
             def request(role, turn, body):
                 sent_system_prompts.append(body["messages"][0]["content"])
+                if "tool_choice" in body:
+                    recoveries.append(body)
                 reply = next(replies)
                 if isinstance(reply, Exception):
                     raise reply
@@ -36,10 +39,13 @@ class WriterRetryTest(unittest.TestCase):
             agent.request = request
             tools = {"apply_patch": (tool("apply_patch", "Write a patch", "patch"),
                                      lambda patch: patches.append(patch) or "applied")}
-            self.assertEqual(agent.run("test-engineer", {}, tools), "done")
+            self.assertEqual(agent.run("coder", {}, tools), "done")
             self.assertEqual(patches, ["first", "second"])
             self.assertNotIn("cut off", sent_system_prompts[1])
             self.assertIn("one small, complete change", sent_system_prompts[2])
+            self.assertEqual(len(recoveries), 1)
+            self.assertEqual(recoveries[0]["tool_choice"]["function"]["name"], "apply_patch")
+            self.assertEqual(recoveries[0]["reasoning_effort"], "none")
 
     def test_second_length_stop_is_reported(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(

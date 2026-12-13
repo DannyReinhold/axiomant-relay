@@ -220,13 +220,13 @@ the input working copy are left intact. The output contains JSONL tool/model
 traces and accepted artifacts. An already approved ticket can be supplied
 with `--ticket` to skip chat.
 
-If a writing role hits the provider output limit, the harness asks for a
-smaller patch. For Test Engineer recovery it requests one bounded
-`append_test` call with thinking disabled when supported. A successful
-recovery can resume normal test work. At most three append recoveries are
-possible per role invocation, subject to the overall turn limit. A second
-consecutive truncation ends the attempt. Earlier completed tool calls remain
-in effect within that invocation, and the token limit stays unchanged.
+If a writing role hits the provider output limit, the recovery request offers
+one write tool: `append_test` for the Test Engineer, or `apply_patch` for other
+writers. The harness requests disabled thinking where supported. Recovery
+patches are capped at 1800 UTF-8 bytes. After a successful recovery the role
+continues with its normal tools. Up to three separated recoveries are possible
+within the role's turn limit. A second consecutive truncation stops the
+attempt. Earlier completed tool calls remain in effect during recovery.
 
 
 In interactive mode, Ctrl+C interrupts the current model request or ticket
