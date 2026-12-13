@@ -25,6 +25,7 @@ from terminal import Terminal, clean
 PROMPTS = json.loads(Path(__file__).with_name("workflows.json").read_text(encoding="utf-8"))
 MAX_TEXT = 24000
 DEFAULT_RESPONSE_RESERVE = 4096
+THINKING_LEVELS = ("none", "low", "medium", "high", "provider")
 WRITER_ROLES = {"bootstrap", "test-engineer", "coder"}
 SHORT_PATCH_RETRY = (
     "The provider cut off your last response before any tool from that response ran. "
@@ -42,6 +43,7 @@ CHAT_HELP = """Chat commands
   /show ID       Show one ticket with its full specification
   /drafts        Show all stored drafts as JSON
   /status        Show session and execution settings
+  /thinking LEVEL   Set thinking effort (none, low, medium, high, provider)
   /approve ID    Review execution settings and run an eligible draft
   /retry         Retry the last failed planning request
   /help          Show these commands
@@ -139,7 +141,7 @@ def tool(name, description, *parameters):
 
 
 class Agent:
-    def __init__(self, model, trace, *, timeout=180, stream=True, show_reasoning=True, plain=False, stream_usage=False, budget=None):
+    def __init__(self, model, trace, *, timeout=180, stream=True, show_reasoning=True, plain=False, stream_usage=False, budget=None, thinking_level="low"):
         self.model = model
         self.trace = trace
         self.endpoint = os.environ["RELAY_MODEL_ENDPOINT"]
@@ -147,6 +149,7 @@ class Agent:
         self.timeout = timeout
         self.stream = stream
         self.stream_usage = stream_usage
+        self.thinking_level = thinking_level
         self.show_reasoning = show_reasoning
         self.terminal = Terminal(plain=plain)
         self.budget = budget if budget is not None else ContextBudget(16384, DEFAULT_RESPONSE_RESERVE)
@@ -162,6 +165,8 @@ class Agent:
         if estimate + body.get("max_tokens", self.budget.reserve) > self.budget.window:
             raise ModelError(f"{label} needs about {estimate} input tokens. Shorten the request or raise --context-window.")
         body.setdefault("max_tokens", self.budget.reserve)
+        if self.thinking_level != "provider":
+            body["reasoning_effort"] = self.thinking_level
         call_id = uuid.uuid4().hex
         headers = {"Content-Type": "application/json"}
         if self.key:
@@ -214,7 +219,11 @@ class Agent:
             ):
                 reason = f"timed out (socket timeout {self.timeout}s)"
             elif isinstance(error, HTTPError):
-                reason = f"HTTP {error.code}" + ("; try --no-stream if streaming is unsupported" if self.stream else "")
+                reason = f"HTTP {error.code}"
+                if error.code in (400, 422) and self.thinking_level != "provider":
+                    reason += "; use --thinking-level provider if the endpoint rejects reasoning_effort"
+                if self.stream:
+                    reason += "; try --no-stream if streaming is unsupported"
             elif isinstance(error, ModelOutputLimit):
                 reason = (f"{error} (requested output limit: {body['max_tokens']} tokens). "
                           "Ask for a shorter draft or increase --response-reserve for regular model turns. "
@@ -515,6 +524,8 @@ def main():
     parser.add_argument("--hide-reasoning", action="store_true", help="hide provider reasoning in the terminal")
     parser.add_argument("--plain", action="store_true", help="disable styled terminal output")
     parser.add_argument("--stream-usage", action="store_true", help="request provider token counts in SSE streams")
+    parser.add_argument("--thinking-level", choices=THINKING_LEVELS, default="low",
+                        help="provider reasoning effort (default: %(default)s); provider omits the field")
     parser.add_argument("--context-window", type=int, default=16384, help="effective provider context window in tokens")
     parser.add_argument("--response-reserve", type=int, default=DEFAULT_RESPONSE_RESERVE,
                         help="tokens reserved and allowed for each response (default: %(default)s)")
@@ -540,7 +551,7 @@ def main():
     timeout = args.model_timeout or (600 if args.local else 180)
     agent = Agent(args.model, args.out / "trace.jsonl", timeout=timeout,
                   stream=not args.no_stream, show_reasoning=not args.hide_reasoning, plain=args.plain,
-                  stream_usage=args.stream_usage,
+                  stream_usage=args.stream_usage, thinking_level=args.thinking_level,
                   budget=ContextBudget(args.context_window, args.response_reserve))
     state_file = args.out / "state.json"
     state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
@@ -624,7 +635,7 @@ def main():
             execute(json.loads(args.ticket.read_text(encoding="utf-8")))
             return
         print(f"Planner chat. Model socket timeout: {timeout}s. "
-              f"Response limit: {args.response_reserve} tokens. Trace: {agent.trace}", flush=True)
+              f"Response limit: {args.response_reserve} tokens. Thinking: {agent.thinking_level}. Trace: {agent.trace}", flush=True)
         if project is None:
             print("Open project. Describe what you want to build. /approve proposes execution settings for confirmation.")
         else:
@@ -646,8 +657,9 @@ def main():
             if line.startswith("/"):
                 action, *arguments = line.split()
                 commands_with_id = {"/approve", "/show"}
+                commands_with_argument = commands_with_id | {"/thinking"}
                 commands_without_arguments = {"/help", "/tickets", "/drafts", "/status", "/retry", "/quit"}
-                if action not in commands_with_id | commands_without_arguments:
+                if action not in commands_with_argument | commands_without_arguments:
                     print("Unknown command. Use /help.")
                     continue
                 if action in commands_with_id and len(arguments) != 1:
@@ -655,6 +667,13 @@ def main():
                     continue
                 if action in commands_without_arguments and arguments:
                     print(f"Usage: {action}")
+                    continue
+                if action == "/thinking":
+                    if len(arguments) != 1 or arguments[0] not in THINKING_LEVELS:
+                        print("Usage: /thinking " + "|".join(THINKING_LEVELS))
+                    else:
+                        agent.thinking_level = arguments[0]
+                        print(f"Thinking: {agent.thinking_level}")
                     continue
                 if action == "/quit":
                     break
@@ -668,7 +687,7 @@ def main():
                     print(f"Mode: {'planning and execution' if project and args.image else 'interactive execution approval' if project is None else 'planning only'}\n"
                           f"Project: {args.project or '(open planning)'}\nBase: {base}\n"
                           f"Tickets: {len(drafts)} saved, {len(approved)} implemented\n"
-                          f"Retry pending: {'yes' if failed_turn else 'no'}\n"
+                          f"Thinking: {agent.thinking_level}\nRetry pending: {'yes' if failed_turn else 'no'}\n"
                           f"Session: {state_file}\nTrace: {agent.trace}")
                 elif action in commands_with_id:
                     key = arguments[0]

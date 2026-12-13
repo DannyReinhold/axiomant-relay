@@ -112,6 +112,18 @@ answer text. Counts, elapsed time and observed rates are available in the
 trace when reported or calculable.
 
 
+### Thinking effort
+
+The harness sends `reasoning_effort: low` by default on model calls, including
+specialists and context compaction. Start it with `--thinking-level high` for
+a different default, or use `/thinking high` in chat to change subsequent
+calls for the current process. The choices are `none`, `low`, `medium`, `high`
+and `provider`. Use `provider` to omit the field if the endpoint does not
+support it or to apply the server's own default. The provider may implement
+these levels differently for each model. `--hide-reasoning` only changes
+terminal display. It does not change model effort.
+
+
 ### Context management
 
 Set `--context-window` to the effective context size configured at the model
