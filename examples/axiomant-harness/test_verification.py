@@ -91,6 +91,28 @@ class CoderGateTest(unittest.TestCase):
                               {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}},
                               {"id": "TICKET-1", "owner": "game"}, save_checkpoint=save_checkpoint)
 
+    def test_direct_workflow_repairs_failed_gate_with_coder_only(self):
+        self.workspace.verify.side_effect = [
+            {"exitCode": 1, "log": "artifact missing"},
+            {"exitCode": 0, "log": "smoke check passed"},
+        ]
+        self.agent.run.return_value = "implemented"
+        project = {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}}
+        saved = []
+        self.assertEqual(implementation(self.agent, self.workspace, "base", project,
+                                        {"id": "TICKET-1", "owner": "game"}, workflow="direct",
+                                        save_checkpoint=saved.append), "commit")
+        calls = self.agent.run.call_args_list
+        self.assertEqual([call.args[0] for call in calls], ["coder", "coder"])
+        self.assertNotIn("on_call_limit", calls[0].kwargs)
+        self.assertEqual(calls[1].args[1]["feedback"]["log"], "artifact missing")
+        self.assertEqual(saved[-1]["stage"], "complete")
+        gate_events = [call.args[2] for call in self.agent.event.call_args_list
+                       if call.args[1] == "build.completed"]
+        self.assertEqual([event["passed"] for event in gate_events], [False, True])
+        self.assertEqual(gate_events[-1]["workflow"], "direct")
+        self.assertGreaterEqual(gate_events[-1]["activeSeconds"], 0)
+
     def test_coder_and_final_reviewer_receive_approved_test_handoff(self):
         self.implementation([1, 0])
         calls = {call.args[0]: call for call in self.agent.run.call_args_list}

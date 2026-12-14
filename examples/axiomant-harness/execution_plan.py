@@ -9,7 +9,7 @@ IMAGE_REFERENCE = re.compile(
 WINDOWS_DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?", re.IGNORECASE)
 
 
-def validated_execution_plan(value, ticket, image_override=None):
+def validated_execution_plan(value, ticket, image_override=None, *, workflow="classic"):
     if not isinstance(value, dict):
         raise ValueError("Execution proposal must be a JSON object")
 
@@ -36,7 +36,7 @@ def validated_execution_plan(value, ticket, image_override=None):
     bootstrap = ticket.get("kind") == "bootstrap"
     if bootstrap and tests:
         raise ValueError("Bootstrap uses implementation paths only; set tests to an empty list")
-    if not bootstrap and not tests:
+    if not bootstrap and not tests and workflow == "classic":
         raise ValueError("The proposal needs separate test paths for a regular ticket")
 
     for implementation_path in implementation:

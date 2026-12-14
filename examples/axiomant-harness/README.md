@@ -333,3 +333,29 @@ python3 experiments/vernac/run.py \
   --repository /path/to/disposable.git --base FULL_COMMIT_ID \
   --out /tmp/axiomant-experiment-01
 ```
+
+## Compare a direct workflow with test-first
+
+Start the harness as usual with `--workflow direct` and a separate session
+directory. For example, from the project directory on Windows:
+
+```powershell
+py -3.13 C:\path\to\axiomant-relay\examples\axiomant-harness\harness.py --model Qwen4-35B-A3B-UD-Q4_K_XL --local --workflow direct --out .git/axiomant-direct
+```
+
+Draft or submit the same ticket and pin the same starting commit with
+`--base` when comparing runs. Keep the model settings and the external
+acceptance check the same. In direct mode the Coder implements the ticket
+and the harness runs the approved offline verification command. A red result
+goes back to the Coder for bounded repair. Existing test paths are protected.
+Without a pre-existing suite, approve a smoke check against the deliverable.
+A smoke check only establishes the properties it actually checks, so apply
+the same behavioral acceptance check to the Pi and harness artifacts.
+
+Use a separate session directory with `--workflow classic` for the
+test-first workflow with role reviews. For timing, read the first
+`verification / build.completed` trace entry with `expected: green` and
+`passed: true`. Its `activeSeconds` includes preflight, coding, and
+verification for the current attempt to execute or resume the workflow,
+starting after planning and operator approval. Compare fresh runs for
+end-to-end implementation timing. Correlate checks via `runId`.

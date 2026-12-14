@@ -698,11 +698,11 @@ def plan(agent, workspace, base, project, history, drafts, memory=None, *, escal
     return agent.run("planner", context(history[memory["through"]:], memory["summary"]), tools)
 
 
-def propose_execution(agent, workspace, base, ticket, image, earlier, unavailable=None):
+def propose_execution(agent, workspace, base, ticket, image, earlier, unavailable=None, *, workflow="classic"):
     proposal = {}
 
     def submit(plan_json):
-        validated = validated_execution_plan(json.loads(plan_json), ticket, image)
+        validated = validated_execution_plan(json.loads(plan_json), ticket, image, workflow=workflow)
         proposal.clear()
         proposal.update(validated)
         return "Proposal validated. The operator must confirm it before execution."
@@ -712,7 +712,7 @@ def propose_execution(agent, workspace, base, ticket, image, earlier, unavailabl
         tool("propose_execution", "Submit execution settings for operator confirmation", "plan_json"), submit,
     )
     agent.run("execution-plan", {"ticket": ticket, "imageOverride": image, "previousOwnerPlan": earlier,
-                                 "previousVerificationFailure": unavailable},
+                                 "previousVerificationFailure": unavailable, "workflow": workflow},
               tools, stop_after="propose_execution")
     if not proposal:
         raise ValueError("The agent supplied no valid execution proposal")
@@ -747,7 +747,12 @@ def gate_context(result, tools):
     return {**result, "log": log[:600] + "\n[Middle omitted; use read_gate_log.]\n" + log[-1200:]}
 
 
-def implementation(agent, workspace, initial, project, ticket, *, resume=None, save_checkpoint=None):
+def implementation(agent, workspace, initial, project, ticket, *, resume=None, save_checkpoint=None,
+                   workflow="classic"):
+    started = time.monotonic()
+    run_id = uuid.uuid4().hex
+    run_info = {"ticket": ticket.get("id"), "workflow": workflow, "runId": run_id, "resumed": resume is not None}
+    direct = workflow == "direct"
     owner = project["owners"][ticket["owner"]]
     all_tests = tuple(path for item in project["owners"].values() for path in item.get("tests", []))
     verification = workspace.verification_settings()
@@ -756,6 +761,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
     except VerificationEnvironmentError as error:
         agent.event("verification", "preflight.failed", {**verification, "error": str(error)})
         raise
+    agent.event("harness", "workflow.started", {**run_info, "preflightSeconds": round(time.monotonic() - started, 3)})
     agent.event("verification", "preflight.completed", {**verification, **preflight})
     agent.terminal.status("Verification", f"{verification['image']} | preflight {preflight['status']}")
     context = {"ticket": ticket, "project": project.get("brief", ""), "moduleKnowledge": owner.get("knowledge", ""),
@@ -800,6 +806,13 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                         "feedback": gate_context(feedback, tools) if isinstance(feedback, dict) else feedback}
         if approved_tests is not None:
             role_context["approvedTests"] = approved_tests
+        if direct:
+            role_context["workflowGuidance"] = (
+                "Implement the smallest complete version meeting the ticket criteria. "
+                "Write the first runnable version early. Use any existing verification only for a specific diagnosis. "
+                "The harness will run the approved check after submission."
+            )
+
         def assess_progress(recent_calls, extra_calls):
             workspace.gate(base, allowed, forbidden)
             verdict = {}
@@ -834,7 +847,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             return verdict["findings"] if verdict["decision"] == "escalate" else None
 
         run_options = {"stop_after": "submit_work"}
-        if role == "coder":
+        if role == "coder" and not direct:
             run_options["on_call_limit"] = assess_progress
         report = agent.run(role, role_context, tools, **run_options)
         report = handoff.get("summary", report)
@@ -890,7 +903,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         message = ("Expected red result" if red else "Tests passed before implementation; expected red") if expect_red else (
             f"Failed (exit {result['exitCode']})" if red else "Passed")
         agent.event("verification", "build.completed",
-                    {**result, "stage": stage, "commit": commit, "attempt": attempt,
+                    {**result, **run_info, "stage": stage, "commit": commit, "attempt": attempt,
+                     "activeSeconds": round(time.monotonic() - started, 3),
                      "expected": "red" if expect_red else "green", "passed": passed})
         details = f"Stage: {stage} · Exit code: {result['exitCode']}"
         if not passed and red and result.get("log"):
@@ -908,7 +922,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
     if bootstrap and ticket["owner"] != project.get("bootstrapOwner"):
         raise ValueError("Bootstrap requires the configured bootstrap owner")
 
-    state = resume or {"stage": "bootstrap" if bootstrap else "test-engineer", "head": initial,
+    first_stage = "bootstrap" if bootstrap else ("coder" if direct else "test-engineer")
+    state = resume or {"stage": first_stage, "head": initial, "testCommit": initial,
                        "testAttempts": 0, "coderAttempts": 0, "feedback": ""}
     if resume:
         workspace.git("reset", "--hard", state["head"])
@@ -941,6 +956,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         stage = state["stage"]
         head = state["head"]
         if stage == "complete":
+            agent.event("harness", "workflow.completed",
+                        {**run_info, "commit": head, "activeSeconds": round(time.monotonic() - started, 3)})
             return head
         if stage == "planner-escalation":
             raise PlannerEscalation(state["escalation"]["findings"])
@@ -990,7 +1007,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         elif stage == "coder-gate":
             result = run_gate("coder", head, state["coderAttempts"])
             if result["exitCode"] == 0:
-                advance("reviewer", gate=result)
+                advance("complete" if direct else "reviewer", gate=result)
             else:
                 repair_coder(result)
         elif stage == "reviewer":
@@ -1063,6 +1080,8 @@ def main():
     parser.add_argument("--image", help="trusted image containing the configured verification tools")
     parser.add_argument("--out", type=Path, help="session directory (default: axiomant-harness in the Git directory)")
     parser.add_argument("--ticket", type=Path, help="run one already approved ticket without chat")
+    parser.add_argument("--workflow", choices=("classic", "direct"), default="classic",
+                        help="direct runs one Coder with a verification gate; classic includes test-first and reviews")
     parser.add_argument("--local", action="store_true", help="use a 600-second model timeout for local inference")
     parser.add_argument("--model-timeout", type=int, help="override the model socket timeout in seconds")
     parser.add_argument("--no-stream", action="store_true", help="use JSON responses with endpoints without SSE support")
@@ -1137,6 +1156,7 @@ def main():
         return {key: {**entry["workflow"]["escalation"], "commit": entry["workflow"]["head"]}
                 for key, entry in workflow_checkpoints.items()
                 if entry["workflow"]["stage"] == "planner-escalation"
+                and entry["identity"].get("workflow", "classic") == args.workflow
                 and drafts.get(key) == entry["identity"]["ticket"]}
 
     def save_state():
@@ -1157,16 +1177,20 @@ def main():
         def select_execution(ticket):
             key = ticket["id"]
             cached = execution_plans.get(key)
-            if cached and cached.get("ticket") == ticket and cached.get("base") == base and not cached.get("verificationFailure"):
-                proposal = validated_execution_plan(cached["settings"], ticket, args.image)
+            if (cached and cached.get("ticket") == ticket and cached.get("base") == base
+                    and cached.get("workflow", "classic") == args.workflow and not cached.get("verificationFailure")):
+                proposal = validated_execution_plan(cached["settings"], ticket, args.image, workflow=args.workflow)
             else:
                 earlier = next((entry["settings"] for entry in reversed(list(execution_plans.values()))
-                                if entry["ticket"].get("owner") == ticket["owner"]), None)
+                                if entry["ticket"].get("owner") == ticket["owner"]
+                                and entry.get("workflow", "classic") == args.workflow), None)
                 failure = cached.get("verificationFailure") if cached else None
-                proposal = propose_execution(agent, workspace, base, ticket, args.image, earlier, failure)
+                options = {"workflow": args.workflow} if args.workflow != "classic" else {}
+                proposal = propose_execution(agent, workspace, base, ticket, args.image, earlier, failure, **options)
             agent.terminal.sections(f"Execution proposal · {key}", [
                 ("Write access", [("Implementation", "\n".join(proposal["implementation"])),
-                                  ("Tests", "\n".join(proposal["tests"]) or "None")]),
+                                  ("Tests", ("Existing checks are read-only" if args.workflow == "direct" else
+                                             "\n".join(proposal["tests"]) or "None"))]),
                 ("Verification", [("Image", proposal["image"]),
                                    ("Arguments", json.dumps(proposal["verificationCommand"], ensure_ascii=True)),
                                    ("Network", "Disabled inside the container"), ("Base", base[:12])]),
@@ -1175,7 +1199,7 @@ def main():
                 agent.terminal.status("Execution cancelled", "The ticket is still a draft.", style="yellow")
                 agent.event("harness", "execution.cancelled", {"ticket": key})
                 return None
-            execution_plans[key] = {"ticket": ticket, "base": base, "settings": proposal}
+            execution_plans[key] = {"ticket": ticket, "base": base, "settings": proposal, "workflow": args.workflow}
             save_state()
             agent.event("harness", "execution.approved", {"ticket": key, "base": base, **proposal})
             return proposal
@@ -1200,6 +1224,8 @@ def main():
             key = ticket["id"]
             identity = {"ticket": ticket, "base": base, "repository": str(repository),
                         "project": current_project, "verification": current_workspace.verification_settings()}
+            if args.workflow != "classic":
+                identity["workflow"] = args.workflow
             saved = workflow_checkpoints.get(key)
             resume = None
             if saved:
@@ -1228,8 +1254,9 @@ def main():
                             {"ticket": key, "commit": progress["head"], "nextStage": progress["stage"]})
 
             try:
+                workflow_options = {"workflow": args.workflow} if args.workflow != "classic" else {}
                 commit = implementation(agent, current_workspace, base, current_project, ticket,
-                                        resume=resume, save_checkpoint=save_checkpoint)
+                                        resume=resume, save_checkpoint=save_checkpoint, **workflow_options)
             except VerificationEnvironmentError as error:
                 if project is None:
                     execution_plans[ticket["id"]]["verificationFailure"] = str(error)
