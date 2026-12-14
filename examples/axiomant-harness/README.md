@@ -375,6 +375,13 @@ Test Reviewer checks the assertions and fixture wiring. A green check still
 requires the final code review. If the test now exposes a genuine code defect,
 the Coder gets the new failure. Test repairs use their own attempt budget.
 
+When a final review finds both test and implementation defects, the Reviewer
+uses `submit_mixed_verdict` to record the two sets of findings. The workflow
+checkpoints the code findings while the Test Engineer repairs the tests.
+Once the Test Reviewer approves the repair, the Coder receives the pending
+code findings even if the gate is already green. Verification and final
+review run again on the resulting commit.
+
 Default budgets are 131072 context tokens and 65536 response tokens.
 With `--local`, the harness also requests an 8192-token llama.cpp
 `thinking_budget_tokens` budget. Override it with `--reasoning-budget`;

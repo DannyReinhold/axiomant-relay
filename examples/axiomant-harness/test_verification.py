@@ -72,8 +72,13 @@ class CoderGateTest(unittest.TestCase):
         def run(role, context, tools, *, stop_after=None, on_call_limit=None):
             self.roles.append(role)
             if role in ("test-reviewer", "reviewer"):
-                self.assertEqual(set(tools), {"list_files", "read_file", "read_file_lines", "read_diff", "submit_verdict"})
-                self.assertEqual(stop_after, "submit_verdict")
+                expected_tools = {"list_files", "read_file", "read_file_lines", "read_diff", "submit_verdict"}
+                expected_stop = "submit_verdict"
+                if role == "reviewer":
+                    expected_tools.add("submit_mixed_verdict")
+                    expected_stop = ("submit_verdict", "submit_mixed_verdict")
+                self.assertEqual(set(tools), expected_tools)
+                self.assertEqual(stop_after, expected_stop)
                 code = context["verificationGate"]["exitCode"]
                 if role == "reviewer":
                     self.assertEqual(code, 0)
@@ -90,6 +95,57 @@ class CoderGateTest(unittest.TestCase):
         return implementation(self.agent, self.workspace, "base",
                               {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}},
                               {"id": "TICKET-1", "owner": "game"}, save_checkpoint=save_checkpoint)
+
+    def test_mixed_review_repairs_tests_then_code_even_with_green_gate(self):
+        project = {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}}
+        ticket = {"id": "TICKET-1", "owner": "game"}
+        green = {"exitCode": 0, "log": "passed"}
+        resume = {"stage": "reviewer", "head": "implementation", "testCommit": "tests",
+                  "report": "implementation handoff", "testAttempts": 1, "coderAttempts": 1, "gate": green}
+        commits = iter(["repaired-tests", "repaired-code"])
+        self.workspace.git.side_effect = lambda *args: next(commits) if args == ("rev-parse", "HEAD") else ""
+        self.workspace.verify.return_value = green
+        test_findings = "AC4: use integer direction vectors"
+        code_findings = "AC4: remove the invalid guard and wraparound"
+        snapshots = []
+
+        def run(role, context, tools, *, stop_after=None, on_call_limit=None):
+            self.roles.append(role)
+            if role == "reviewer" and len(self.roles) == 1:
+                self.assertIn("submit_mixed_verdict", stop_after)
+                tools["submit_mixed_verdict"][1](test_findings=test_findings, code_findings=code_findings)
+            elif role == "test-engineer":
+                self.assertEqual(context["feedback"]["findings"], test_findings)
+                self.assertNotIn("reviewCodeFindings", context)
+            elif role == "test-reviewer":
+                self.assertEqual(context["reviewMode"], "test-repair")
+                tools["submit_verdict"][1](decision="approve", findings="Test now drives into a wall")
+            elif role == "coder":
+                self.assertEqual(context["feedback"]["exitCode"], 0)
+                self.assertEqual(context["reviewCodeFindings"], code_findings)
+            else:
+                self.assertEqual(context["reviewCodeFindings"], code_findings)
+                tools["submit_verdict"][1](decision="approve", findings="Both findings resolved")
+            return "handoff"
+
+        def checkpoint(state):
+            snapshots.append(state)
+            if state["stage"] == "coder":
+                raise KeyboardInterrupt
+
+        self.agent.run.side_effect = run
+        with self.assertRaises(KeyboardInterrupt):
+            implementation(self.agent, self.workspace, "base", project, ticket,
+                           resume=resume, save_checkpoint=checkpoint)
+        self.assertEqual(self.roles, ["reviewer", "test-engineer", "test-reviewer"])
+        resumed = snapshots[-1]
+        self.assertEqual(resumed["head"], "repaired-tests")
+        self.assertTrue(resumed["codeRepairRequired"])
+        self.assertEqual(implementation(self.agent, self.workspace, "base", project, ticket,
+                                        resume=resumed, save_checkpoint=snapshots.append), "repaired-code")
+        self.assertEqual(self.roles, ["reviewer", "test-engineer", "test-reviewer", "coder", "reviewer"])
+        self.assertEqual(self.workspace.verify.call_count, 2)
+        self.assertEqual(snapshots[-1]["stage"], "complete")
 
     def test_direct_workflow_repairs_failed_gate_with_coder_only(self):
         self.workspace.verify.side_effect = [

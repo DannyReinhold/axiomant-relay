@@ -782,7 +782,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             agent.event("verification", "environment.failed", {**verification, "error": str(error)})
             raise
 
-    def write(role, base, allowed, forbidden, feedback, approved_tests=None):
+    def write(role, base, allowed, forbidden, feedback, approved_tests=None, *, code_findings=None):
         tools = read_tools(workspace, base)
         handoff = {}
 
@@ -827,6 +827,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                         "feedback": gate_context(feedback, tools) if isinstance(feedback, dict) else feedback}
         if approved_tests is not None:
             role_context["approvedTests"] = approved_tests
+        if code_findings:
+            role_context["reviewCodeFindings"] = code_findings
         if direct:
             role_context["workflowGuidance"] = (
                 "Implement the smallest complete version meeting the ticket criteria. "
@@ -884,7 +886,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                       "-c", "core.hooksPath=/dev/null", "commit", "-m", f"{ticket['id']}: {role}")
         return workspace.git("rev-parse", "HEAD").strip(), (report or "")[:1600], objection
 
-    def review(role, preceding, verified, *, base, head, approved_tests=None, review_mode=None):
+    def review(role, preceding, verified, *, base, head, approved_tests=None, review_mode=None,
+               code_findings=None):
         verdict = {}
         valid = {"approve", "changes", "escalate"}
         if role == "reviewer":
@@ -904,13 +907,32 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         choices = ", ".join(sorted(valid))
         tools["submit_verdict"] = (tool("submit_verdict", f"Record one decision ({choices}) and concrete findings",
                                         "decision", "findings"), submit)
+        stop_after = "submit_verdict"
+        if role == "reviewer" and review_mode is None:
+            def submit_mixed(test_findings, code_findings):
+                if any(not isinstance(value, str) or not value.strip() or len(value) > 1600
+                       for value in (test_findings, code_findings)):
+                    raise ValueError("Provide separate concrete test and code findings, each at most 1600 characters")
+                verdict.update(decision="mixed", testFindings=test_findings.strip(),
+                               codeFindings=code_findings.strip())
+                verdict["findings"] = f"**Tests**\n\n{verdict['testFindings']}\n\n**Code**\n\n{verdict['codeFindings']}"
+                return "Test and code findings recorded"
+
+            tools["submit_mixed_verdict"] = (
+                tool("submit_mixed_verdict", "Record both test fixes and code fixes. Tests will be repaired first.",
+                     "test_findings", "code_findings"),
+                submit_mixed,
+            )
+            stop_after = ("submit_verdict", "submit_mixed_verdict")
         role_context = {**context, "preceding": preceding, "verificationGate": gate_context(verified, tools),
                         "diffBase": base, "reviewCommit": head}
         if approved_tests is not None:
             role_context["approvedTests"] = approved_tests
         if review_mode is not None:
             role_context["reviewMode"] = review_mode
-        agent.run(role, role_context, tools, stop_after="submit_verdict")
+        if code_findings:
+            role_context["reviewCodeFindings"] = code_findings
+        agent.run(role, role_context, tools, stop_after=stop_after)
         if not verdict:
             raise ValueError(f"{role} supplied no verdict")
         agent.event(role, "review.verdict", verdict)
@@ -918,6 +940,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             "approve": ("APPROVED", "green"),
             "changes": ("CHANGES REQUESTED", "yellow"),
             "tests": ("TEST CHANGES REQUESTED", "yellow"),
+            "mixed": ("TEST AND CODE CHANGES REQUESTED", "yellow"),
             "escalate": ("ESCALATE TO PLANNER", "red"),
         }[verdict["decision"]]
         agent.terminal.result(role.replace("-", " ").title(), outcome, verdict["findings"],
@@ -963,8 +986,11 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         if save_checkpoint:
             save_checkpoint(state.copy())
 
-    def escalate(source, findings, result=None):
+    def escalate(source, findings, result=None, *, code_findings=None):
         escalation = {"source": source, "findings": findings, "verificationGate": result}
+        code_findings = code_findings or state.get("reviewCodeFindings")
+        if code_findings:
+            escalation["codeFindings"] = code_findings
         advance("planner-escalation", escalation=escalation)
         agent.event("harness", "workflow.escalated", {"ticket": ticket["id"], "commit": state["head"], **escalation})
         raise PlannerEscalation(findings)
@@ -975,10 +1001,14 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                      (feedback if isinstance(feedback, str) else "See the failed gate result."), result)
         advance("test-engineer", feedback=feedback)
 
-    def repair_approved_tests(source, findings, result):
+    def repair_approved_tests(source, findings, result, *, code_findings=None):
         if state["testAttempts"] >= 3:
-            escalate(source, "Test repair budget exhausted. " + findings, result)
-        advance("test-repair", feedback={"source": source, "findings": findings, **result})
+            escalate(source, "Test repair budget exhausted. " + findings, result,
+                     code_findings=code_findings)
+        updates = {}
+        if code_findings:
+            updates = {"reviewCodeFindings": code_findings, "codeRepairRequired": True}
+        advance("test-repair", feedback={"source": source, "findings": findings, **result}, **updates)
 
     def repair_coder(result):
         if state["coderAttempts"] >= 3:
@@ -1025,7 +1055,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         elif stage == "coder":
             try:
                 commit, report, objection = write(stage, head, owner["implementation"], all_tests, state["feedback"],
-                                       state.get("approvedTests"))
+                                       state.get("approvedTests"), code_findings=state.get("reviewCodeFindings"))
             except CoderProgressEscalation as error:
                 workspace.gate(state["testCommit"], owner["implementation"], all_tests)
                 if any(workspace.changes(head)):
@@ -1044,7 +1074,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 advance("test-objection", head=commit, objection=evidence)
             else:
                 advance("coder-gate", head=commit, report=report, rejectedTestObjection=False,
-                        coderAttempts=state["coderAttempts"] + 1)
+                        codeRepairRequired=False, coderAttempts=state["coderAttempts"] + 1)
         elif stage == "test-objection":
             evidence = state["objection"]
             result = evidence["verificationGate"]
@@ -1077,12 +1107,13 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             if verdict["decision"] == "approve":
                 approved_tests = {"commit": head, "findings": verdict["findings"][:1600],
                                   "report": state["testRepairReport"][:1600]}
-                if result["exitCode"] == 0:
+                if result["exitCode"] == 0 and not state.get("codeRepairRequired"):
                     advance("reviewer", testCommit=head, approvedTests=approved_tests)
                 else:
                     advance("coder", testCommit=head, approvedTests=approved_tests,
                             rejectedTestObjection=False, coderAttempts=0,
-                            feedback={"source": "verificationGate", **result})
+                            feedback={"source": "mixedReview" if state.get("codeRepairRequired") else "verificationGate",
+                                      **result})
             elif verdict["decision"] == "changes":
                 repair_approved_tests(stage, verdict["findings"], result)
             else:
@@ -1097,13 +1128,15 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             result = state["gate"]
             verdict = review(stage, state["report"], result,
                              base=initial if "testRepairBase" in state else state["testCommit"], head=head,
-                             approved_tests=state.get("approvedTests"))
+                             approved_tests=state.get("approvedTests"), code_findings=state.get("reviewCodeFindings"))
             if verdict["decision"] == "approve":
                 advance("complete")
             elif verdict["decision"] == "escalate":
                 escalate(stage, verdict["findings"], result)
             elif verdict["decision"] == "tests":
                 repair_approved_tests(stage, verdict["findings"], result)
+            elif verdict["decision"] == "mixed":
+                repair_approved_tests(stage, verdict["testFindings"], result, code_findings=verdict["codeFindings"])
             elif state["coderAttempts"] >= 3:
                 escalate(stage, "Implementation repair budget exhausted. " + verdict["findings"], result)
             else:
