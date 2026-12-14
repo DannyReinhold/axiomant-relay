@@ -47,6 +47,7 @@ CHAT_HELP = [
         ("/show ID", "View the complete ticket"),
         ("/drafts", "View all drafts as JSON"),
         ("/approve ID", "Review execution settings and run an eligible draft"),
+        ("/apply [ID]", "Bring the latest saved ticket files into the project working tree"),
     ]),
     ("Session", [
         ("/status", "View session and execution settings"),
@@ -1206,6 +1207,33 @@ def default_base(repository):
         return commit
 
 
+def materialize_snapshot(repository, source, target):
+    """Apply a saved tree delta to the working tree, leaving HEAD and the index alone."""
+    git = ["git", "-C", str(repository)]
+    if not all(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", commit) for commit in (source, target)):
+        raise ValueError("Invalid snapshot commit")
+    patch = subprocess.check_output(
+        [*git, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv",
+         "--no-renames", source, target, "--"], timeout=30,
+    )
+    if not patch:
+        return False
+
+    def apply(*options):
+        return subprocess.run([*git, "apply", *options, "-"], input=patch, capture_output=True, timeout=30)
+
+    check = apply("--check")
+    if check.returncode:
+        if apply("--reverse", "--check").returncode == 0:
+            return False
+        diagnostic = check.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(f"Saved changes conflict with the working tree. {diagnostic}")
+    result = apply()
+    if result.returncode:
+        raise ValueError(result.stderr.decode("utf-8", errors="replace").strip())
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", type=Path, help="target Git repository (default: current directory)")
@@ -1295,6 +1323,7 @@ def main():
     execution_plans = state.get("executionPlans", {})
     workflow_checkpoints = state.get("workflowCheckpoints", {})
     execution_outcomes = state.get("executionOutcomes", {})
+    applied_snapshot = state.get("appliedSnapshot")
 
     def pending_escalations():
         return {key: {**entry["workflow"]["escalation"], "commit": entry["workflow"]["head"]}
@@ -1343,7 +1372,8 @@ def main():
                                        "approved": sorted(approved), "contextMemory": memory,
                                        "failedTurn": failed_turn, "executionPlans": execution_plans,
                                        "workflowCheckpoints": workflow_checkpoints,
-                                       "executionOutcomes": execution_outcomes}, indent=2, ensure_ascii=False) + "\n",
+                                       "executionOutcomes": execution_outcomes,
+                                       "appliedSnapshot": applied_snapshot}, indent=2, ensure_ascii=False) + "\n",
                            encoding="utf-8")
         pending.replace(state_file)
 
@@ -1450,12 +1480,68 @@ def main():
                 print(json.dumps(result))
             else:
                 agent.terminal.result(f"Ticket {ticket['id']}", "IMPLEMENTED",
-                                      f"Commit: {commit}\nRef: {ref}", accent="green")
+                                      f"Commit: {commit}\nUse /apply {ticket['id']} to bring the files into your project.",
+                                      accent="green")
             approved.add(ticket["id"])
             workflow_checkpoints.pop(key, None)
             execution_outcomes.pop(key, None)
             base = commit
             save_state()
+
+        def apply_ticket_snapshot(key=None):
+            nonlocal applied_snapshot
+            results_file = args.out / "results.jsonl"
+            results = []
+            if results_file.exists():
+                with results_file.open(encoding="utf-8") as file:
+                    results = [json.loads(line) for line in file if line.strip()]
+            saved = {item["ticket"]: (item["artifact"]["baseCommit"], item["artifact"]["commit"], "completed")
+                     for item in results}
+            saved.update({
+                ticket_id: (entry["identity"]["base"], entry["workflow"]["head"], entry["workflow"]["stage"])
+                for ticket_id, entry in workflow_checkpoints.items()
+                if entry["identity"]["repository"] == str(repository)
+                and entry["identity"].get("workflow", "classic") == args.workflow
+            })
+            if key is None:
+                if not saved:
+                    raise ValueError("There is no saved ticket stand to apply.")
+                if len(saved) != 1:
+                    raise ValueError("Choose a ticket with /apply ID. Available: " + ", ".join(sorted(saved)))
+                key = next(iter(saved))
+            if key not in saved:
+                raise ValueError(f"No saved checkpoint or completed result for {key}.")
+
+            source, target, stage = saved[key]
+            ticket_base = source
+
+            def ancestor(older, newer):
+                probe = subprocess.run(["git", "-C", str(repository), "merge-base", "--is-ancestor", older, newer],
+                                       capture_output=True, timeout=30)
+                if probe.returncode not in (0, 1):
+                    raise ValueError("The saved commit is unavailable in this project repository.")
+                return probe.returncode == 0
+
+            if applied_snapshot and applied_snapshot["repository"] == str(repository):
+                previous = applied_snapshot["commit"]
+                if previous != target and ancestor(target, previous):
+                    raise ValueError("This ticket snapshot predates the last applied stand.")
+                same_ticket_base = applied_snapshot["ticket"] == key and applied_snapshot["base"] == ticket_base
+                if not same_ticket_base and not ancestor(previous, target):
+                    raise ValueError("This ticket snapshot diverges from the last applied stand.")
+                source = previous
+            elif results:
+                first_base = results[0]["artifact"]["baseCommit"]
+                if ancestor(first_base, target):
+                    source = first_base
+
+            changed = materialize_snapshot(repository, source, target)
+            applied_snapshot = {"repository": str(repository), "ticket": key, "commit": target, "base": ticket_base}
+            save_state()
+            agent.event("harness", "snapshot.applied",
+                        {"ticket": key, "commit": target, "stage": stage, "changed": changed})
+            agent.terminal.result(f"Ticket {key}", "APPLIED" if changed else "NO CHANGES TO APPLY",
+                                  f"Directory: {repository}\nSnapshot: {target[:12]} · {stage}", accent="green")
 
         def record_outcome(ticket, outcome, message):
             key = ticket["id"]
@@ -1502,7 +1588,7 @@ def main():
             if line.startswith("/"):
                 action, *arguments = line.split()
                 commands_with_id = {"/approve", "/show"}
-                commands_with_argument = commands_with_id | {"/thinking"}
+                commands_with_argument = commands_with_id | {"/thinking", "/apply"}
                 commands_without_arguments = {"/help", "/tickets", "/drafts", "/status", "/retry", "/quit"}
                 if action not in commands_with_argument | commands_without_arguments:
                     agent.terminal.status("Unknown command", "Use /help to see available commands.", style="yellow")
@@ -1519,6 +1605,15 @@ def main():
                     else:
                         agent.thinking_level = arguments[0]
                         agent.terminal.status("Thinking", agent.thinking_level, style="bold green")
+                    continue
+                if action == "/apply":
+                    if len(arguments) > 1:
+                        print("Usage: /apply [ID]")
+                        continue
+                    try:
+                        apply_ticket_snapshot(*arguments)
+                    except (KeyError, ValueError, OSError, subprocess.SubprocessError) as error:
+                        agent.terminal.result("Apply snapshot", "FAILED", str(error), accent="red")
                     continue
                 if action == "/quit":
                     break

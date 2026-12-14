@@ -393,3 +393,10 @@ Use `/show ID` to see the last recorded failure or interruption and the
 next stage of a saved checkpoint. A resumable execution can be started again
 with `/approve ID`. A Planner escalation requires resolving the recorded
 issue before the ticket can proceed.
+
+Use `/apply ID` to bring a ticket's latest saved checkpoint or completed
+result into the project working tree. When only one ticket has a saved
+result or checkpoint, `/apply` is enough. An unverified checkpoint can be
+applied for inspection. Run the command again when a newer stand is saved.
+The command applies a Git diff to the working tree, leaving the index
+and branch alone. It refuses to overwrite conflicting local edits.

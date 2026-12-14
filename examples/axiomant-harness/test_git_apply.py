@@ -3,7 +3,7 @@ import subprocess
 import tempfile
 import unittest
 
-from harness import Workspace, current_repository, default_base
+from harness import Workspace, current_repository, default_base, materialize_snapshot
 
 
 class GitApplyTest(unittest.TestCase):
@@ -63,6 +63,15 @@ class GitApplyTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Path gate denied"):
             self.workspace.edit_text(path, "aaa", "b", self.base, allowed, ["notes"])
         self.assertEqual(self.workspace.git("show", f":{path}"), "aaa\nγ\n")
+
+    def test_materializing_snapshot_preserves_a_conflicting_local_file(self):
+        self.workspace.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Snapshot")
+        target = self.workspace.git("rev-parse", "HEAD").strip()
+        (self.workspace.path / self.path).write_bytes(b"local edit\n")
+        with self.assertRaisesRegex(ValueError, "conflict"):
+            materialize_snapshot(self.workspace.path, self.base, target)
+        self.assertEqual((self.workspace.path / self.path).read_bytes(), b"local edit\n")
+        self.assertEqual(self.workspace.git("show", f":{self.path}"), "alpha\nbeta\n")
 
     def test_unborn_repository_gets_reusable_private_baseline(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -100,6 +100,48 @@ class ExecutionApprovalTest(unittest.TestCase):
             self.assertEqual(json.loads(state.read_text())["approved"], [TICKET["id"]])
             self.assertEqual(json.loads(state.read_text())["workflowCheckpoints"], {})
 
+    def test_apply_copies_checkpoint_and_later_result_to_project_without_switching_head(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = Path(temp_dir) / "repo"
+            repo.mkdir()
+            harness.current_repository(repo)
+            project = harness.Workspace(repo, None, [])
+            branch = project.git("symbolic-ref", "HEAD")
+            base = harness.default_base(repo)
+            out = Path(temp_dir) / "session"
+            out.mkdir()
+            key = TICKET["id"]
+            (out / "state.json").write_text(json.dumps({"drafts": {key: TICKET}}), encoding="utf-8")
+            cmdline = ["harness.py", "--repository", str(repo), "--model", "fixture", "--out", str(out), "--plain"]
+
+            def implement(agent, workspace, initial, project_config, ticket, *, resume, save_checkpoint):
+                file = workspace.path / "index.html"
+                file.write_bytes(b"finished\n" if resume else b"draft\n")
+                workspace.git("add", "index.html")
+                workspace.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Snapshot")
+                commit = workspace.git("rev-parse", "HEAD").strip()
+                if not resume:
+                    save_checkpoint({"stage": "coder", "head": commit})
+                    raise KeyboardInterrupt
+                return commit
+
+            with patch.dict(os.environ, {"RELAY_MODEL_ENDPOINT": "http://127.0.0.1:1"}), patch(
+                "sys.argv", cmdline
+            ), patch("harness.propose_execution", return_value=PLAN), patch(
+                "harness.implementation", side_effect=implement
+            ), patch("builtins.input", side_effect=[
+                f"/approve {key}", "", "/apply", "/quit",
+                f"/approve {key}", "", f"/apply {key}", f"/apply {key}", "/quit",
+            ]), contextlib.redirect_stdout(io.StringIO()) as output:
+                harness.main()
+                self.assertEqual((repo / "index.html").read_bytes(), b"draft\n")
+                harness.main()
+            self.assertEqual((repo / "index.html").read_bytes(), b"finished\n")
+            self.assertEqual(harness.default_base(repo), base)
+            self.assertEqual(project.git("symbolic-ref", "HEAD"), branch)
+            self.assertEqual(project.git("ls-files"), "")
+            self.assertIn("NO CHANGES TO APPLY", output.getvalue())
+
     def test_planner_reads_checkpoint_and_failure_after_restart(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             repo = Path(temp_dir) / "repo"
