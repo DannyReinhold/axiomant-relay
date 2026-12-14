@@ -3,7 +3,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
-from harness import PlannerEscalation, VerificationEnvironmentError, Workspace, gate_context, implementation
+from harness import ModelError, PlannerEscalation, VerificationEnvironmentError, Workspace, gate_context, implementation
 
 
 class VerificationTest(unittest.TestCase):
@@ -139,6 +139,45 @@ class CoderGateTest(unittest.TestCase):
                     self.workspace.verify.assert_called_once()
                 self.assertEqual([call.args[0] for call in self.agent.run.call_args_list], ["coder", "reviewer"])
                 self.workspace.git.assert_called_once_with("reset", "--hard", head)
+
+    def test_interrupted_test_work_is_saved_and_can_be_submitted_on_resume(self):
+        saved = []
+        self.workspace.changes.return_value = ["tests/pac.test.js"]
+        self.workspace.git.side_effect = lambda *args: "test-snapshot" if "commit-tree" in args else "tree"
+        state = {"stage": "test-engineer", "head": "base", "testAttempts": 0, "coderAttempts": 0, "feedback": ""}
+        args = (self.agent, self.workspace, "base",
+                {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}},
+                {"id": "TICKET-1", "owner": "game"})
+
+        def interrupted(role, context, tools, *, on_call_limit, **options):
+            self.assertIsNone(on_call_limit([], 6))
+            raise ModelError("test-engineer used all 30 model calls")
+
+        self.agent.run.side_effect = interrupted
+        with self.assertRaises(ModelError):
+            implementation(*args, resume=state, save_checkpoint=saved.append)
+        snapshot = saved[-1]
+        self.assertEqual(snapshot["head"], "test-snapshot")
+        self.assertEqual(snapshot["testWorkBase"], "base")
+        self.assertEqual(snapshot["testAttempts"], 0)
+        self.workspace.verify.assert_not_called()
+
+        self.workspace.changes.return_value = [""]
+        self.workspace.verify.return_value = {"exitCode": 1, "log": "feature absent"}
+
+        def submit(role, context, tools, **options):
+            if role == "test-engineer":
+                self.assertIn("saved from this unfinished attempt", context["resumeGuidance"])
+                tools["submit_work"][1](summary="Existing staged tests are ready.")
+            else:
+                self.assertEqual(role, "test-reviewer")
+                self.assertEqual(context["reviewCommit"], "test-snapshot")
+                tools["submit_verdict"][1](decision="escalate", findings="need requirement decision")
+
+        self.agent.run.side_effect = submit
+        with self.assertRaises(PlannerEscalation):
+            implementation(*args, resume=snapshot, save_checkpoint=saved.append)
+        self.workspace.verify.assert_called_once()
 
     def test_mixed_review_repairs_tests_then_code_even_with_green_gate(self):
         project = {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}}

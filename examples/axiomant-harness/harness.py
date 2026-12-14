@@ -419,10 +419,15 @@ class Agent:
                     break
                 reason = on_call_limit(recent_calls, extra_calls)
                 if reason:
-                    raise CoderProgressEscalation(reason)
+                    if role == "coder":
+                        raise CoderProgressEscalation(reason)
+                    raise ModelError(reason)
                 extension_granted = True
                 budget_end = turn + extra_calls
-                self.terminal.status("Coder", f"Progress review approved {extra_calls} additional calls.")
+                if role == "coder":
+                    self.terminal.status("Coder", f"Progress review approved {extra_calls} additional calls.")
+                else:
+                    self.terminal.status(role, f"Saved test changes justify {extra_calls} additional calls.")
             turn += 1
             observation = {"turn": turn, "toolResults": []}
             if on_call_limit:
@@ -474,7 +479,7 @@ class Agent:
                 can_retry = (not recovering_writer and short_patch_retries < 3
                              and role in WRITER_ROLES and recovery_tool in tools and turn < budget_end)
                 if not can_retry:
-                    if not on_call_limit:
+                    if role != "coder" or not on_call_limit:
                         raise
                     if extension_granted:
                         raise CoderProgressEscalation(
@@ -563,9 +568,9 @@ class Agent:
                 if not failed and (name == stop_after or isinstance(stop_after, tuple) and name in stop_after):
                     return ""
                 messages.append({"role": "tool", "tool_call_id": tool_id, "content": json.dumps(output)})
-        if on_call_limit:
+        if role == "coder" and on_call_limit:
             raise CoderProgressEscalation(f"Coder used all {turn} calls including its progress extension.")
-        raise ModelError(f"{role} used all {call_limit} model calls without finishing. "
+        raise ModelError(f"{role} used all {turn} model calls without finishing. "
                          "Use --model-call-budget to allow more calls for a role.")
 
 
@@ -854,6 +859,11 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             role_context["approvedTests"] = approved_tests
         if code_findings:
             role_context["reviewCodeFindings"] = code_findings
+        if role == "test-engineer" and allow_unchanged:
+            role_context["resumeGuidance"] = (
+                "The index contains test changes saved from this unfinished attempt. Inspect them and finish only "
+                "what remains. If the suite already meets the ticket, use submit_work without further edits."
+            )
         if direct:
             role_context["workflowGuidance"] = (
                 "Implement the smallest complete version meeting the ticket criteria. "
@@ -894,9 +904,17 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                                   verdict["findings"], accent="green" if continues else "red", markdown=True)
             return verdict["findings"] if verdict["decision"] == "escalate" else None
 
+        def check_test_progress(recent_calls, extra_calls):
+            if not any(workspace.changes(base)):
+                return "Test Engineer reached the model call limit without new staged test changes."
+            agent.event(role, "model.calls_extended", {**run_info, "additionalCalls": extra_calls})
+            return None
+
         run_options = {"stop_after": ("submit_work", "submit_test_objection") if can_object else "submit_work"}
         if role == "coder" and not direct:
             run_options["on_call_limit"] = assess_progress
+        elif role == "test-engineer":
+            run_options["on_call_limit"] = check_test_progress
         report = agent.run(role, role_context, tools, **run_options)
         report = handoff.get("summary", report)
         workspace.gate(base, allowed, forbidden)
@@ -907,7 +925,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 return base, report, objection
             if allow_unchanged and "summary" in handoff:
                 agent.event(role, "review.unchanged_handoff", {**run_info, "commit": base, "summary": report})
-                agent.terminal.result("Coder", "NO CHANGES · REVIEW REQUIRED", report, accent="yellow", markdown=True)
+                agent.terminal.result(role.replace("-", " ").title(), "NO CHANGES · REVIEW REQUIRED",
+                                      report, accent="yellow", markdown=True)
                 if can_object:
                     objection = "Coder submitted the unchanged implementation after a failed gate. " + report
                 return base, report, objection
@@ -1057,6 +1076,24 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         agent.terminal.status("Coder", f"Retrying failed checks ({3 - state['coderAttempts']} repair attempts left)")
         advance("coder", feedback={"source": "verificationGate", **result})
 
+    def write_tests(stage, head, forbidden):
+        original = state.get("testWorkBase") or head
+        try:
+            commit, report, _ = write("test-engineer", head, owner["tests"], forbidden, state["feedback"],
+                                      allow_unchanged=original != head)
+        except (ModelError, KeyboardInterrupt):
+            if save_checkpoint and any(workspace.changes(head)):
+                workspace.gate(head, owner["tests"], forbidden)
+                tree = workspace.git("write-tree").strip()
+                snapshot = workspace.git("-c", "user.name=Relay Harness", "-c",
+                                         "user.email=harness@localhost", "-c", "commit.gpgSign=false",
+                                         "commit-tree", tree, "-p", head,
+                                         "-m", f"{ticket['id']}: unfinished tests").strip()
+                advance(stage, head=snapshot, testWorkBase=original)
+                agent.terminal.status("Checkpoint", "Unfinished tests saved for /approve.", style="yellow")
+            raise
+        return commit, report, original
+
     def recover():
         escalation = state["escalation"]
         stage = state["recoveryStage"]
@@ -1123,8 +1160,9 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 raise ValueError("Build verification failed. See the trace.")
             advance("complete")
         elif stage == "test-engineer":
-            commit, report, _ = write(stage, head, owner["tests"], (), state["feedback"])
-            advance("test-gate", head=commit, report=report, testAttempts=state["testAttempts"] + 1)
+            commit, report, _ = write_tests(stage, head, ())
+            advance("test-gate", head=commit, report=report, testWorkBase=None,
+                    testAttempts=state["testAttempts"] + 1)
         elif stage == "test-gate" or (stage == "test-reviewer" and "redGate" not in state):
             result = run_gate("test-engineer", head, state["testAttempts"], expect_red=True)
             if result["exitCode"] != 0:
@@ -1188,10 +1226,9 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             else:
                 escalate(stage, f"Coder: {evidence['coder']}\nReviewer: {verdict['findings']}", result)
         elif stage == "test-repair":
-            commit, report, _ = write("test-engineer", head, owner["tests"], owner["implementation"],
-                                      state["feedback"])
-            advance("test-repair-gate", head=commit, testRepairBase=head, testRepairReport=report,
-                    testAttempts=state["testAttempts"] + 1)
+            commit, report, original = write_tests(stage, head, owner["implementation"])
+            advance("test-repair-gate", head=commit, testRepairBase=original, testRepairReport=report,
+                    testWorkBase=None, testAttempts=state["testAttempts"] + 1)
         elif stage == "test-repair-gate":
             result = run_gate("test-repair", head, state["testAttempts"])
             advance("test-repair-review", gate=result)

@@ -206,3 +206,27 @@ class WriterRetryTest(unittest.TestCase):
                 resumed = request.call_args_list[5].args[2]
                 self.assertIn("tool", [item["role"] for item in resumed["messages"]])
             self.assertEqual(writes, ["index.html"])
+
+    def test_test_engineer_can_submit_after_writing_on_the_last_regular_call(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"RELAY_MODEL_ENDPOINT": "http://127.0.0.1:1"}
+        ), contextlib.redirect_stdout(io.StringIO()):
+            agent = Agent("fixture", Path(directory) / "trace.jsonl", plain=True, model_call_budget=1)
+            outcomes = []
+            tools = {
+                "apply_patch": (tool("apply_patch", "Write test", "patch"), lambda patch: outcomes.append(patch)),
+                "submit_work": (tool("submit_work", "Submit work", "summary"), lambda summary: outcomes.append(summary)),
+            }
+            submit = {"tool_calls": [{"id": "submit", "function": {
+                "name": "submit_work", "arguments": '{"summary":"ready for the red gate"}',
+            }}]}
+
+            def extend(calls, extra):
+                self.assertEqual(outcomes, ["test code"])
+                self.assertEqual(extra, 1)
+                return None
+
+            with patch.object(agent, "request", side_effect=[patch_call("one", "test code"), submit]) as request:
+                agent.run("test-engineer", {}, tools, stop_after="submit_work", on_call_limit=extend)
+                self.assertEqual(request.call_count, 2)
+            self.assertEqual(outcomes, ["test code", "ready for the red gate"])
