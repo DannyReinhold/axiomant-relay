@@ -68,7 +68,7 @@ class ExecutionApprovalTest(unittest.TestCase):
                 self.assertEqual(json.loads(state.read_text())["executionPlans"][TICKET["id"]]["base"], base)
                 return resume["head"]
 
-            def plan(agent, workspace, base, project, history, drafts, memory, *, escalations):
+            def plan(agent, workspace, base, project, history, drafts, memory, *, escalations, execution_status):
                 saved = json.loads(state.read_text())
                 if saved.get("failedTurn") is None:
                     drafts["NEW"] = {"id": "NEW", "owner": "pacman-game"}
@@ -99,3 +99,44 @@ class ExecutionApprovalTest(unittest.TestCase):
             self.assertIn("Planning interrupted", output.getvalue())
             self.assertEqual(json.loads(state.read_text())["approved"], [TICKET["id"]])
             self.assertEqual(json.loads(state.read_text())["workflowCheckpoints"], {})
+
+    def test_planner_reads_checkpoint_and_failure_after_restart(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = Path(temp_dir) / "repo"
+            repo.mkdir()
+            base = harness.default_base(harness.current_repository(repo))
+            out = Path(temp_dir) / "session"
+            out.mkdir()
+            state = out / "state.json"
+            key = TICKET["id"]
+            state.write_text(json.dumps({"drafts": {key: TICKET}}), encoding="utf-8")
+            cmdline = ["harness.py", "--repository", str(repo), "--base", base,
+                       "--model", "fixture", "--out", str(out), "--plain"]
+
+            def implement(agent, workspace, initial, project, ticket, *, resume, save_checkpoint):
+                save_checkpoint({"stage": "coder", "head": initial,
+                                 "feedback": {"exitCode": 1, "log": "canvas recorder disconnected"}})
+                raise ValueError("coder produced no changes")
+
+            def model(agent, role, context, tools, **options):
+                self.assertEqual(role, "planner")
+                self.assertEqual(context["drafts"][key]["status"], "resume available")
+                self.assertEqual(context["drafts"][key]["lastOutcome"], "failed")
+                status = tools["read_ticket_execution"][1](ticket_id=key)
+                self.assertEqual(status["nextStage"], "coder")
+                self.assertEqual(status["checkpoint"], base)
+                self.assertEqual(status["lastError"], "coder produced no changes")
+                self.assertEqual(status["feedback"]["log"], "canvas recorder disconnected")
+                self.assertEqual(context["escalatedTickets"], [])
+                return "Resume at coder."
+
+            with patch.dict(os.environ, {"RELAY_MODEL_ENDPOINT": "http://127.0.0.1:1"}), patch(
+                "sys.argv", cmdline
+            ), patch("harness.propose_execution", return_value=PLAN), patch(
+                "harness.implementation", side_effect=implement
+            ), patch.object(harness.Agent, "run", autospec=True, side_effect=model) as request, patch(
+                "builtins.input", side_effect=[f"/approve {key}", "", "/quit", f"Is {key} blocked?", "/quit"],
+            ), contextlib.redirect_stdout(io.StringIO()):
+                harness.main()
+                harness.main()
+            request.assert_called_once()

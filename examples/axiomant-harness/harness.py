@@ -66,13 +66,13 @@ def ticket_status(ticket, approved):
     return "draft"
 
 
-def print_tickets(drafts, approved, terminal, escalations=()):
+def print_tickets(drafts, approved, terminal, execution_status):
     if not drafts:
         terminal.status("Tickets", "No tickets saved.")
         return
     rows = []
     for key, ticket in drafts.items():
-        state = "escalated" if key in escalations else ticket_status(ticket, approved)
+        state = execution_status[key]["status"]
         blocked_by = sorted(set(ticket.get("dependsOn") or []) - approved) if state == "blocked" else []
         rows.append((key, state, str(ticket.get("owner", "-")), str(ticket.get("title", "-")),
                      ", ".join(blocked_by)))
@@ -599,7 +599,7 @@ def read_tools(workspace, base):
     }
 
 
-def plan(agent, workspace, base, project, history, drafts, memory=None, *, escalations=None):
+def plan(agent, workspace, base, project, history, drafts, memory=None, *, escalations=None, execution_status=None):
     tools = {}
     unavailable = set()
     for name, worker in CONSULTATIONS.items():
@@ -642,9 +642,18 @@ def plan(agent, workspace, base, project, history, drafts, memory=None, *, escal
             lambda ticket_id: escalations[ticket_id],
         )
 
+    if execution_status:
+        tools["read_ticket_execution"] = (
+            tool("read_ticket_execution", "Read the saved execution status, checkpoint and evidence for a ticket",
+                 "ticket_id"),
+            lambda ticket_id: execution_status[ticket_id],
+        )
+
     def context(recent, summary):
         return {"project": project, "conversation": recent, "earlierConversationSummary": summary, "escalatedTickets": list(escalations or {}),
-                "drafts": {key: {field: ticket.get(field) for field in ("title", "owner", "dependsOn")}
+                "drafts": {key: {**{field: ticket.get(field) for field in ("title", "owner", "dependsOn")},
+                                  **{field: execution_status[key][field] for field in ("status", "nextStage", "lastOutcome")
+                                     if execution_status and field in execution_status.get(key, {})}}
                            for key, ticket in drafts.items()}}
 
     if memory is None:
@@ -1285,6 +1294,7 @@ def main():
     failed_turn = state.get("failedTurn")
     execution_plans = state.get("executionPlans", {})
     workflow_checkpoints = state.get("workflowCheckpoints", {})
+    execution_outcomes = state.get("executionOutcomes", {})
 
     def pending_escalations():
         return {key: {**entry["workflow"]["escalation"], "commit": entry["workflow"]["head"]}
@@ -1293,12 +1303,47 @@ def main():
                 and entry["identity"].get("workflow", "classic") == args.workflow
                 and drafts.get(key) == entry["identity"]["ticket"]}
 
+    def ticket_execution_status():
+        escalations = pending_escalations()
+        statuses = {}
+        for key, ticket in drafts.items():
+            status = ticket_status(ticket, approved)
+            detail = {"ticket": key, "status": status}
+            saved = workflow_checkpoints.get(key)
+            identity = saved["identity"] if saved else {}
+            if saved and (identity["ticket"] == ticket and identity["base"] == base
+                          and identity["repository"] == str(repository)
+                          and identity.get("workflow", "classic") == args.workflow):
+                checkpoint = saved["workflow"]
+                detail.update(nextStage=checkpoint["stage"], checkpoint=checkpoint["head"])
+                if status == "draft":
+                    detail["status"] = "resume available"
+                if checkpoint.get("feedback"):
+                    feedback = checkpoint["feedback"]
+                    detail["feedback"] = gate_context(feedback, {}) if isinstance(feedback, dict) else feedback
+                if checkpoint.get("reviewCodeFindings"):
+                    detail["reviewCodeFindings"] = checkpoint["reviewCodeFindings"]
+            previous = execution_outcomes.get(key)
+            if (previous and previous["ticket"] == ticket and previous["base"] == base
+                    and previous["workflow"] == args.workflow and status != "implemented"):
+                detail["lastOutcome"] = previous["outcome"]
+                detail["lastError"] = previous["message"]
+                if detail["status"] == "draft":
+                    detail["status"] = "retry available"
+            if key in escalations:
+                detail.update(status="escalated", escalation=escalations[key]["findings"])
+            if status == "blocked":
+                detail["waitingFor"] = sorted(set(ticket.get("dependsOn") or []) - approved)
+            statuses[key] = detail
+        return statuses
+
     def save_state():
         pending = state_file.with_suffix(".tmp")
         pending.write_text(json.dumps({"base": base, "history": history, "drafts": drafts,
                                        "approved": sorted(approved), "contextMemory": memory,
                                        "failedTurn": failed_turn, "executionPlans": execution_plans,
-                                       "workflowCheckpoints": workflow_checkpoints}, indent=2, ensure_ascii=False) + "\n",
+                                       "workflowCheckpoints": workflow_checkpoints,
+                                       "executionOutcomes": execution_outcomes}, indent=2, ensure_ascii=False) + "\n",
                            encoding="utf-8")
         pending.replace(state_file)
 
@@ -1408,11 +1453,29 @@ def main():
                                       f"Commit: {commit}\nRef: {ref}", accent="green")
             approved.add(ticket["id"])
             workflow_checkpoints.pop(key, None)
+            execution_outcomes.pop(key, None)
             base = commit
             save_state()
 
+        def record_outcome(ticket, outcome, message):
+            key = ticket["id"]
+            execution_outcomes[key] = {"ticket": ticket, "base": base, "workflow": args.workflow,
+                                       "outcome": outcome, "message": message[:4000]}
+            save_state()
+            agent.event("harness", f"implementation.{outcome}", {"ticket": key, "reason": message})
+
         if args.ticket:
-            execute(json.loads(args.ticket.read_text(encoding="utf-8")))
+            ticket = json.loads(args.ticket.read_text(encoding="utf-8"))
+            try:
+                execute(ticket)
+            except KeyboardInterrupt:
+                record_outcome(ticket, "cancelled", "Execution interrupted")
+                raise
+            except PlannerEscalation:
+                raise
+            except (KeyError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+                record_outcome(ticket, "failed", str(error))
+                raise
             return
         print(f"Planner chat. Model socket timeout: {timeout}s. "
               f"Context: {args.context_window:,} tokens. Response limit: {args.response_reserve:,} tokens. "
@@ -1462,20 +1525,20 @@ def main():
                 if action == "/help":
                     agent.terminal.sections("Chat commands", CHAT_HELP)
                 elif action == "/tickets":
-                    print_tickets(drafts, approved, agent.terminal, pending_escalations())
+                    print_tickets(drafts, approved, agent.terminal, ticket_execution_status())
                 elif action == "/drafts":
                     agent.terminal.json_document("Stored drafts", drafts)
                 elif action == "/status":
                     escalations = pending_escalations()
-                    blocked = sum(ticket_status(ticket, approved) == "blocked" for ticket in drafts.values())
-                    ready = sum(ticket_status(ticket, approved) == "draft" and key not in escalations
-                                for key, ticket in drafts.items())
+                    states = [detail["status"] for detail in ticket_execution_status().values()]
                     mode = "Interactive approval" if project is None else (
                         "Configured execution" if args.image else "Planning only")
                     agent.terminal.sections("Session status", [
                         ("Execution", [("Mode", mode), ("Project", args.project or "Open project"),
                                        ("Base commit", base)]),
-                        ("Tickets", [("Ready drafts", ready), ("Blocked", blocked),
+                        ("Tickets", [("Ready drafts", states.count("draft")), ("Blocked", states.count("blocked")),
+                                     ("Resumable", states.count("resume available")),
+                                     ("Retry without checkpoint", states.count("retry available")),
                                      ("Implemented", len(approved)), ("Planner escalations", len(escalations)),
                                      ("Retry pending", "Yes" if failed_turn else "No")]),
                         ("Model", [("Name", args.model), ("Thinking", agent.thinking_level),
@@ -1490,9 +1553,15 @@ def main():
                     if ticket is None:
                         agent.terminal.status("Ticket not found", "Use /tickets to see ticket IDs.", style="yellow")
                     elif action == "/show":
-                        state = ticket_status(ticket, approved)
+                        detail = ticket_execution_status()[key]
                         escalation = pending_escalations().get(key)
-                        agent.terminal.ticket_details(key, "escalated" if escalation else state, ticket)
+                        agent.terminal.ticket_details(key, detail["status"], ticket)
+                        if "nextStage" in detail or "lastOutcome" in detail:
+                            rows = [(label, detail[field]) for label, field in (
+                                ("Next stage", "nextStage"), ("Commit", "checkpoint"),
+                                ("Last outcome", "lastOutcome"), ("Reason", "lastError"),
+                            ) if field in detail]
+                            agent.terminal.sections(f"Execution · {key}", [("Saved status", rows)])
                         if escalation:
                             agent.terminal.result(f"Ticket {key}", "ESCALATED", escalation["findings"],
                                                   accent="red", markdown=True)
@@ -1502,8 +1571,8 @@ def main():
                         try:
                             execute(ticket)
                         except KeyboardInterrupt:
+                            record_outcome(ticket, "cancelled", "Execution interrupted")
                             workspace.git("reset", "--hard", base)
-                            agent.event("harness", "implementation.cancelled", {"ticket": key})
                             agent.terminal.result(
                                 f"Ticket {key}", "INTERRUPTED",
                                 "Workspace restored. Use /approve to resume from the last saved workflow step.",
@@ -1515,8 +1584,8 @@ def main():
                                                   f"{error}\n\nAsk the Planner to revise {key}.",
                                                   accent="red", markdown=True)
                         except (KeyError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+                            record_outcome(ticket, "failed", str(error))
                             workspace.git("reset", "--hard", base)
-                            agent.event("harness", "implementation.failed", str(error))
                             agent.terminal.result(f"Ticket {key}", "FAILED", str(error), accent="red")
                 elif action == "/retry":
                     if failed_turn is not None:
@@ -1529,7 +1598,7 @@ def main():
             operator = {"role": "operator", "text": line}
             try:
                 answer = plan(agent, workspace, base, project, [*history, operator], drafts, memory,
-                              escalations=pending_escalations())
+                              escalations=pending_escalations(), execution_status=ticket_execution_status())
             except KeyboardInterrupt:
                 failed_turn = line
                 save_state()

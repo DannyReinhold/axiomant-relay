@@ -387,3 +387,9 @@ With `--local`, the harness also requests an 8192-token llama.cpp
 `thinking_budget_tokens` budget. Override it with `--reasoning-budget`;
 use `--reasoning-budget -1` to omit the provider-specific field. The model
 server and chat template must support and honor it.
+
+The Planner sees the saved execution status separately from ticket drafts.
+Use `/show ID` to see the last recorded failure or interruption and the
+next stage of a saved checkpoint. A resumable execution can be started again
+with `/approve ID`. A Planner escalation requires resolving the recorded
+issue before the ticket can proceed.
