@@ -18,6 +18,16 @@ except ImportError:
     Console = None
 
 
+TICKET_STATUS_STYLES = {
+    "draft": "cyan",
+    "blocked": "yellow",
+    "implemented": "green",
+    "escalated": "magenta",
+    "retry available": "yellow",
+    "resume available": "cyan",
+}
+
+
 def clean(text):
     return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)
 
@@ -98,7 +108,7 @@ class Terminal:
         table.add_column("Owner", style="dim", overflow="fold")
         table.add_column("Title / dependencies", ratio=1, overflow="fold")
         for key, state, owner, title, waiting in rows:
-            style = {"draft": "cyan", "blocked": "yellow", "implemented": "green", "escalated": "magenta"}[state]
+            style = TICKET_STATUS_STYLES.get(state, "white")
             description = Text(clean(title))
             if waiting:
                 description.append(f"\nWaiting for {clean(waiting)}", style="dim")
@@ -128,7 +138,7 @@ class Terminal:
                 value = json.dumps(value, ensure_ascii=False)
             rows.append((labels.get(field, field), value))
         self.sections(title, [("Ticket details", rows)],
-                      accent={"draft": "cyan", "blocked": "yellow", "implemented": "green", "escalated": "magenta"}[state])
+                      accent=TICKET_STATUS_STYLES.get(state, "white"))
 
     def json_document(self, title, value):
         document = json.dumps(value, indent=2, ensure_ascii=False)
