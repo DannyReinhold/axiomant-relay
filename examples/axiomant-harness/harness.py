@@ -378,12 +378,20 @@ class Agent:
         call_limit = self.model_call_budget or (24 if role in WRITER_ROLES else 16)
         extra_calls = min(6, call_limit) if on_call_limit else 0
         recent_calls = []
-        for turn in range(1, call_limit + extra_calls + 1):
-            if turn == call_limit + 1:
+        turn = 0
+        budget_end = call_limit
+        extension_granted = False
+        while True:
+            if turn == budget_end:
+                if not on_call_limit or extension_granted:
+                    break
                 reason = on_call_limit(recent_calls, extra_calls)
                 if reason:
                     raise CoderProgressEscalation(reason)
+                extension_granted = True
+                budget_end = turn + extra_calls
                 self.terminal.status("Coder", f"Progress review approved {extra_calls} additional calls.")
+            turn += 1
             observation = {"turn": turn, "toolResults": []}
             if on_call_limit:
                 recent_calls = [*recent_calls[-4:], observation]
@@ -403,17 +411,32 @@ class Agent:
                 if self.thinking_level != "provider":
                     body["reasoning_effort"] = "none"
             try:
-                message = self.request(role, turn, body)
+                try:
+                    message = self.request(role, turn, body)
+                except ModelError as error:
+                    cause = error.__cause__
+                    if not recovering_writer or not isinstance(cause, HTTPError) or cause.code not in (400, 422):
+                        raise
+                    # Some compatible endpoints reject named tool choice or disabled thinking.
+                    fallback = {key: value for key, value in body.items()
+                                if key not in ("tool_choice", "reasoning_effort")}
+                    self.event(role, "model.recovery_provider_fallback", {"turn": turn})
+                    message = self.request(role, turn, fallback)
             except ModelOutputLimit:
                 observation["truncated"] = True
-                if on_call_limit and turn == call_limit:
-                    recovering_writer = False
-                    continue
-                if on_call_limit and turn == call_limit + extra_calls:
-                    raise CoderProgressEscalation("Coder hit the output limit on the last extension call.")
-                if (recovering_writer or short_patch_retries >= 3 or role not in WRITER_ROLES
-                        or "apply_patch" not in tools or turn == call_limit + extra_calls):
-                    raise
+                can_retry = (not recovering_writer and short_patch_retries < 3
+                             and role in WRITER_ROLES and recovery_tool in tools and turn < budget_end)
+                if not can_retry:
+                    if not on_call_limit:
+                        raise
+                    if extension_granted:
+                        raise CoderProgressEscalation(
+                            f"Coder output was cut off on call {turn} and could not recover during its extension."
+                        )
+                    budget_end = turn
+                    self.terminal.status(role, "Output cut off. Asking for a progress review before continuing.")
+                    if recovery_tool not in tools or recovering_writer:
+                        continue
                 short_patch_retries += 1
                 recovering_writer = True
                 guidance = SHORT_PATCH_RETRY
@@ -427,17 +450,9 @@ class Agent:
                     messages[0] = {**messages[0], "content": messages[0]["content"] + "\n\n" + guidance}
                 self.event(role, "model.retry_short_patch", {"afterTurn": turn, "recovery": short_patch_retries,
                                                              "forcedTool": recovery_tool})
-                self.terminal.status(role, f"Output cut off. Retrying with one small {recovery_tool} call.")
+                if can_retry:
+                    self.terminal.status(role, f"Output cut off. Retrying with one small {recovery_tool} call.")
                 continue
-            except ModelError as error:
-                cause = error.__cause__
-                if not recovering_writer or not isinstance(cause, HTTPError) or cause.code not in (400, 422):
-                    raise
-                # Some compatible endpoints reject named tool choice or disabled thinking.
-                fallback = {key: value for key, value in body.items()
-                            if key not in ("tool_choice", "reasoning_effort")}
-                self.event(role, "model.recovery_provider_fallback", {"turn": turn})
-                message = self.request(role, turn, fallback)
             bounded_recovery = recovering_writer
             if bounded_recovery:
                 calls = message.get("tool_calls") or []
@@ -486,7 +501,7 @@ class Agent:
                     return ""
                 messages.append({"role": "tool", "tool_call_id": tool_id, "content": json.dumps(output)})
         if on_call_limit:
-            raise CoderProgressEscalation(f"Coder used all {call_limit + extra_calls} calls including its progress extension.")
+            raise CoderProgressEscalation(f"Coder used all {turn} calls including its progress extension.")
         raise ModelError(f"{role} used all {call_limit} model calls without finishing. "
                          "Use --model-call-budget to allow more calls for a role.")
 

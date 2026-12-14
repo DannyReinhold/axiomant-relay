@@ -269,7 +269,8 @@ save the findings, commit and gate evidence for the Planner. Ask the Planner
 to revise the escalated ticket in chat. The unchanged ticket stays paused.
 
 
-When the Coder reaches its call budget, a read-only progress reviewer checks
+When the Coder reaches its call budget or cannot recover from a truncated
+response, a read-only progress reviewer checks
 the current staged diff and up to five recent call summaries. It decides
 whether the Coder remains on track and records an observation. It does not
 propose a fix or issue the final verdict. Approval grants one extension of

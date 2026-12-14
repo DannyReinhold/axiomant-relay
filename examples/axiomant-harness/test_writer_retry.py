@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from harness import Agent, ModelOutputLimit, tool
+from harness import Agent, CoderProgressEscalation, ModelOutputLimit, tool
 
 
 def patch_call(call_id, text):
@@ -129,7 +129,6 @@ class WriterRetryTest(unittest.TestCase):
             self.assertEqual(patches, ["one", "two"])
 
     def test_progress_escalation_stops_before_requesting_extra_call(self):
-        from harness import CoderProgressEscalation
         with tempfile.TemporaryDirectory() as directory, patch.dict(
             os.environ, {"RELAY_MODEL_ENDPOINT": "http://127.0.0.1:1"}
         ), contextlib.redirect_stdout(io.StringIO()):
@@ -139,3 +138,42 @@ class WriterRetryTest(unittest.TestCase):
                 with self.assertRaisesRegex(CoderProgressEscalation, "repeated same failure"):
                     agent.run("coder", {}, tools, on_call_limit=lambda *_: "repeated same failure")
             self.assertEqual(request.call_count, 1)
+
+    def test_unrecoverable_length_triggers_progress_review_before_budget_end(self):
+        for outcome in ("resume", "declined", "truncated again"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory, patch.dict(
+                os.environ, {"RELAY_MODEL_ENDPOINT": "http://127.0.0.1:1"}
+            ), contextlib.redirect_stdout(io.StringIO()):
+                agent = Agent("fixture", Path(directory) / "trace.jsonl", plain=True, model_call_budget=24)
+                patches = []
+                tools = {"apply_patch": (tool("apply_patch", "Write patch", "patch"),
+                                         lambda patch: patches.append(patch) or "applied")}
+                responses = [patch_call("1", "first"), ModelOutputLimit("length"), ModelOutputLimit("length")]
+                if outcome == "resume":
+                    responses.extend([patch_call("2", "second"), {"content": "done"}])
+                elif outcome == "truncated again":
+                    responses.append(ModelOutputLimit("length"))
+
+                with patch.object(agent, "request", side_effect=responses) as request:
+                    def decide(recent, extra):
+                        self.assertEqual(request.call_count, 3)
+                        self.assertEqual(extra, 6)
+                        self.assertEqual(patches, ["first"])
+                        self.assertEqual(recent[0]["toolResults"][0]["tool"], "apply_patch")
+                        self.assertTrue(all(call["truncated"] for call in recent[1:]))
+                        return "No evidence of progress" if outcome == "declined" else None
+
+                    if outcome == "resume":
+                        self.assertEqual(agent.run("coder", {}, tools, on_call_limit=decide), "done")
+                        self.assertEqual(patches, ["first", "second"])
+                    else:
+                        error = "No evidence of progress" if outcome == "declined" else "during its extension"
+                        with self.assertRaisesRegex(CoderProgressEscalation, error):
+                            agent.run("coder", {}, tools, on_call_limit=decide)
+                        self.assertEqual(patches, ["first"])
+
+                    self.assertEqual(request.call_count, len(responses))
+                    if outcome != "declined":
+                        body = request.call_args_list[3].args[2]
+                        self.assertEqual(body["tool_choice"]["function"]["name"], "apply_patch")
+                        self.assertEqual(body["reasoning_effort"], "none")
