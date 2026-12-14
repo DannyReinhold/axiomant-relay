@@ -47,6 +47,18 @@ class Terminal:
             line.append(clean(message), style=style)
             self.console.print(line, highlight=False)
 
+    def result(self, label, outcome, details="", *, accent="cyan", markdown=False):
+        title = clean(f"{label} · {outcome}")
+        body = clean(details).strip()
+        if self.console is None:
+            print(f"[{title}]", flush=True)
+            if body:
+                print(body, flush=True)
+            return
+        content = Markdown(body) if markdown else Text(body)
+        self.console.print(Panel(content, title=Text(title, style=f"bold {accent}"),
+                                 title_align="left", border_style=accent, padding=(0, 1)))
+
     def sections(self, title, sections, *, accent="cyan"):
         if self.console is None:
             print(clean(title))

@@ -807,7 +807,9 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             if not verdict:
                 return "Progress review supplied no decision."
             agent.event("progress-reviewer", "review.progress_verdict", verdict)
-            agent.terminal.status("Progress review", f"{verdict['decision']}: {verdict['findings']}")
+            continues = verdict["decision"] == "continue"
+            agent.terminal.result("Progress review", "CONTINUE" if continues else "ESCALATE",
+                                  verdict["findings"], accent="green" if continues else "red", markdown=True)
             return verdict["findings"] if verdict["decision"] == "escalate" else None
 
         run_options = {"stop_after": "submit_work"}
@@ -849,7 +851,14 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         if not verdict:
             raise ValueError(f"{role} supplied no verdict")
         agent.event(role, "review.verdict", verdict)
-        print(f"{role}: {verdict['decision']} — {verdict['findings']}")
+        outcome, accent = {
+            "approve": ("APPROVED", "green"),
+            "changes": ("CHANGES REQUESTED", "yellow"),
+            "tests": ("TEST CHANGES REQUESTED", "yellow"),
+            "escalate": ("ESCALATE TO PLANNER", "red"),
+        }[verdict["decision"]]
+        agent.terminal.result(role.replace("-", " ").title(), outcome, verdict["findings"],
+                              accent=accent, markdown=True)
         return verdict
 
     def run_gate(stage, commit, attempt=None, *, expect_red=False):
@@ -862,8 +871,16 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         agent.event("verification", "build.completed",
                     {**result, "stage": stage, "commit": commit, "attempt": attempt,
                      "expected": "red" if expect_red else "green", "passed": passed})
-        agent.terminal.status("Verification gate", message,
-                              style="green" if passed else "yellow")
+        details = f"Stage: {stage} · Exit code: {result['exitCode']}"
+        if not passed and red and result.get("log"):
+            summary = gate_context(result, {})
+            if summary.get("failures"):
+                failures = "\n".join(f"{item['test']}: {item['error']}" if "error" in item else item["test"]
+                                     for item in summary["failures"])
+                details += "\n\n" + failures
+            else:
+                details += "\n\n" + summary["log"]
+        agent.terminal.result("Verification gate", message, details, accent="green" if passed else "red")
         return result
 
     bootstrap = ticket.get("kind") == "bootstrap"
@@ -1202,7 +1219,11 @@ def main():
             result = {"artifact": {"baseCommit": base, "commit": commit}, "ref": ref, "ticket": ticket["id"]}
             with (args.out / "results.jsonl").open("a", encoding="utf-8") as file:
                 print(json.dumps(result), file=file)
-            print(json.dumps(result))
+            if args.ticket:
+                print(json.dumps(result))
+            else:
+                agent.terminal.result(f"Ticket {ticket['id']}", "IMPLEMENTED",
+                                      f"Commit: {commit}\nRef: {ref}", accent="green")
             approved.add(ticket["id"])
             workflow_checkpoints.pop(key, None)
             base = commit
@@ -1289,7 +1310,8 @@ def main():
                         escalation = pending_escalations().get(key)
                         agent.terminal.ticket_details(key, "escalated" if escalation else state, ticket)
                         if escalation:
-                            agent.terminal.status("Planner escalation", escalation["findings"], style="yellow")
+                            agent.terminal.result(f"Ticket {key}", "ESCALATED", escalation["findings"],
+                                                  accent="red", markdown=True)
                     elif ticket_status(ticket, approved) != "draft":
                         print(f"Ticket {key} is {ticket_status(ticket, approved)}. Use /show {key} for details.")
                     else:
@@ -1298,17 +1320,20 @@ def main():
                         except KeyboardInterrupt:
                             workspace.git("reset", "--hard", base)
                             agent.event("harness", "implementation.cancelled", {"ticket": key})
-                            agent.terminal.status("Execution interrupted",
-                                                  "Workspace restored. Use /approve to resume from the last saved workflow step.",
-                                                  style="yellow")
+                            agent.terminal.result(
+                                f"Ticket {key}", "INTERRUPTED",
+                                "Workspace restored. Use /approve to resume from the last saved workflow step.",
+                                accent="yellow",
+                            )
                         except PlannerEscalation as error:
                             workspace.git("reset", "--hard", base)
-                            agent.terminal.status("Planner escalation", f"{error} Ask the Planner to revise {key}.",
-                                                  style="yellow")
+                            agent.terminal.result(f"Ticket {key}", "ESCALATED TO PLANNER",
+                                                  f"{error}\n\nAsk the Planner to revise {key}.",
+                                                  accent="red", markdown=True)
                         except (KeyError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
                             workspace.git("reset", "--hard", base)
                             agent.event("harness", "implementation.failed", str(error))
-                            agent.terminal.status("Implementation failed", str(error), style="bold red")
+                            agent.terminal.result(f"Ticket {key}", "FAILED", str(error), accent="red")
                 elif action == "/retry":
                     if failed_turn is not None:
                         line = failed_turn
