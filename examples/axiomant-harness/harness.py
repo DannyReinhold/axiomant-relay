@@ -782,7 +782,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             agent.event("verification", "environment.failed", {**verification, "error": str(error)})
             raise
 
-    def write(role, base, allowed, forbidden, feedback, approved_tests=None, *, code_findings=None):
+    def write(role, base, allowed, forbidden, feedback, approved_tests=None, *, code_findings=None,
+              allow_unchanged=False):
         tools = read_tools(workspace, base)
         handoff = {}
 
@@ -879,6 +880,12 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         objection = handoff.get("objection")
         if not any(changes):
             if objection:
+                return base, report, objection
+            if allow_unchanged and "summary" in handoff:
+                agent.event(role, "review.unchanged_handoff", {**run_info, "commit": base, "summary": report})
+                agent.terminal.result("Coder", "NO CHANGES · REVIEW REQUIRED", report, accent="yellow", markdown=True)
+                if can_object:
+                    objection = "Coder submitted the unchanged implementation after a failed gate. " + report
                 return base, report, objection
             raise ValueError(f"{role} produced no changes")
         agent.event(role, "gate.passed", {"base": base, "paths": changes})
@@ -1053,9 +1060,13 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             else:
                 repair_tests(stage, verdict["findings"], result)
         elif stage == "coder":
+            feedback = state["feedback"]
+            code_findings = state.get("reviewCodeFindings") or (feedback if isinstance(feedback, str) else None)
             try:
-                commit, report, objection = write(stage, head, owner["implementation"], all_tests, state["feedback"],
-                                       state.get("approvedTests"), code_findings=state.get("reviewCodeFindings"))
+                commit, report, objection = write(
+                    stage, head, owner["implementation"], all_tests, feedback, state.get("approvedTests"),
+                    code_findings=code_findings, allow_unchanged=bool(feedback) and not direct,
+                )
             except CoderProgressEscalation as error:
                 workspace.gate(state["testCommit"], owner["implementation"], all_tests)
                 if any(workspace.changes(head)):
@@ -1074,7 +1085,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 advance("test-objection", head=commit, objection=evidence)
             else:
                 advance("coder-gate", head=commit, report=report, rejectedTestObjection=False,
-                        codeRepairRequired=False, coderAttempts=state["coderAttempts"] + 1)
+                        codeRepairRequired=False, reviewCodeFindings=code_findings,
+                        coderAttempts=state["coderAttempts"] + 1)
         elif stage == "test-objection":
             evidence = state["objection"]
             result = evidence["verificationGate"]

@@ -96,6 +96,50 @@ class CoderGateTest(unittest.TestCase):
                               {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}},
                               {"id": "TICKET-1", "owner": "game"}, save_checkpoint=save_checkpoint)
 
+    def test_unchanged_coder_handoff_keeps_commit_and_routes_to_review(self):
+        for red in (False, True):
+            with self.subTest(red=red):
+                self.agent.reset_mock()
+                self.workspace.reset_mock()
+                head = "existing-code"
+                findings = "Check out-of-bounds movement"
+                evidence = "The existing boundary check rejects movement outside the board."
+                gate = {"exitCode": int(red), "log": "fixture assertion" if red else "passed"}
+                self.workspace.changes.return_value = [""]
+                self.workspace.verify.return_value = gate
+                feedback = {"source": "verificationGate", **gate} if red else findings
+                resume = {"stage": "coder", "head": head, "testCommit": "tests",
+                          "report": "previous handoff", "testAttempts": 1, "coderAttempts": 1,
+                          "feedback": feedback}
+
+                def run(role, context, tools, **options):
+                    if role == "coder":
+                        tools["submit_work"][1](summary=evidence)
+                    else:
+                        self.assertEqual(role, "reviewer")
+                        self.assertEqual(context["reviewCommit"], head)
+                        self.assertIn(evidence, context["preceding"])
+                        if red:
+                            self.assertEqual(context["reviewMode"], "test-objection")
+                            tools["submit_verdict"][1](decision="escalate", findings="need requirement decision")
+                        else:
+                            self.assertEqual(context["reviewCodeFindings"], findings)
+                            tools["submit_verdict"][1](decision="approve", findings="verified existing guard")
+
+                self.agent.run.side_effect = run
+                args = (self.agent, self.workspace, "base",
+                        {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}},
+                        {"id": "TICKET-1", "owner": "game"})
+                if red:
+                    with self.assertRaisesRegex(PlannerEscalation, "need requirement decision"):
+                        implementation(*args, resume=resume)
+                    self.workspace.verify.assert_not_called()
+                else:
+                    self.assertEqual(implementation(*args, resume=resume), head)
+                    self.workspace.verify.assert_called_once()
+                self.assertEqual([call.args[0] for call in self.agent.run.call_args_list], ["coder", "reviewer"])
+                self.workspace.git.assert_called_once_with("reset", "--hard", head)
+
     def test_mixed_review_repairs_tests_then_code_even_with_green_gate(self):
         project = {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}}
         ticket = {"id": "TICKET-1", "owner": "game"}
