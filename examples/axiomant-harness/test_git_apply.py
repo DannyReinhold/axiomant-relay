@@ -50,8 +50,11 @@ class GitApplyTest(unittest.TestCase):
         self.assertEqual(self.workspace.git("show", f":{path}"), "const x = 1;\nassert.equal(x, 1);\n")
         with self.assertRaisesRegex(ValueError, "Path gate denied"):
             self.workspace.append_test("index.html", "bad", base, ["tests"], [])
-        with self.assertRaisesRegex(ValueError, "1200"):
-            self.workspace.append_test(path, "x" * 1201, base, ["tests"], [])
+        section = "ä" * 2048
+        self.workspace.append_test(path, section, base, ["tests"], [])
+        self.assertTrue(self.workspace.git("show", f":{path}").endswith(section + "\n"))
+        with self.assertRaisesRegex(ValueError, "4096"):
+            self.workspace.append_test(path, section + "x", base, ["tests"], [])
 
     def test_edit_creates_and_replaces_exact_text_inside_allowed_paths(self):
         path = "notes/new.txt"

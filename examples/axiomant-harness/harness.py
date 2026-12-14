@@ -25,6 +25,8 @@ from terminal import Terminal, clean
 
 PROMPTS = json.loads(Path(__file__).with_name("workflows.json").read_text(encoding="utf-8"))
 MAX_TEXT = 24000
+APPEND_TEST_BYTES = 4096
+RECOVERY_APPEND_TEST_BYTES = 1200
 DEFAULT_CONTEXT_WINDOW = 131072
 DEFAULT_RESPONSE_RESERVE = 65536
 DEFAULT_REASONING_BUDGET = 8192
@@ -194,8 +196,8 @@ class Workspace:
         return "Patch applied and path gate passed"
 
     def append_test(self, path, text, base, allowed, forbidden):
-        if not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > 1200:
-            raise ValueError("Append a single small section of at most 1200 UTF-8 bytes")
+        if not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > APPEND_TEST_BYTES:
+            raise ValueError(f"Append a test section of at most {APPEND_TEST_BYTES} UTF-8 bytes")
         return self.edit_text(path, "", text, base, allowed, forbidden, append=True)
 
     def edit_text(self, path, old_text, new_text, base, allowed, forbidden, *, append=False):
@@ -502,7 +504,7 @@ class Agent:
                 elif recovery_tool == "append_test":
                     guidance = (
                         "The last response was cut off before any of its tools ran. Keep earlier changes. "
-                        "Use append_test for exactly one small complete test or helper, at most 1200 UTF-8 bytes. "
+                        f"Use append_test for one small test or helper, at most {RECOVERY_APPEND_TEST_BYTES} UTF-8 bytes. "
                         "Continue the remaining criteria in later turns. Do not write a preamble."
                     )
                 if short_patch_retries == 1:
@@ -546,6 +548,10 @@ class Agent:
                         patch = arguments.get("patch")
                         if not isinstance(patch, str) or len(patch.encode("utf-8")) > 1800:
                             raise ValueError("Recovery patch must be a complete diff of at most 1800 UTF-8 bytes")
+                    if bounded_recovery and name == "append_test":
+                        section = arguments.get("text")
+                        if not isinstance(section, str) or len(section.encode("utf-8")) > RECOVERY_APPEND_TEST_BYTES:
+                            raise ValueError(f"Recovery append must be at most {RECOVERY_APPEND_TEST_BYTES} UTF-8 bytes")
                     if bounded_recovery and name == "edit_text":
                         values = [arguments.get(key) for key in ("old_text", "new_text")]
                         if any(not isinstance(value, str) for value in values) or sum(
@@ -833,7 +839,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         )
         if role == "test-engineer":
             tools["append_test"] = (
-                tool("append_test", "Create or append one small text section (up to 1200 UTF-8 bytes) in an approved test file",
+                tool("append_test", f"Create or append a coherent test section in an approved file (up to {APPEND_TEST_BYTES} UTF-8 bytes)",
                      "path", "text"),
                 lambda path, text: workspace.append_test(path, text, base, allowed, forbidden),
             )

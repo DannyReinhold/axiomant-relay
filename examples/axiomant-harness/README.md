@@ -227,7 +227,7 @@ file, submit an exact text fragment that occurs once. The harness generates
 the diff and applies the same path gate as for `apply_patch`. Use
 `read_file_lines` to fetch the lines around a specific failure. The harness
 requests disabled thinking where supported and limits recovery edits to
-1800 UTF-8 bytes (1200 for `append_test`). After a successful recovery the role
+1800 UTF-8 bytes (1200 for `append_test`, which allows 4096 in regular calls). After a successful recovery the role
 continues with its normal tools. Up to three separated recoveries are possible
 within the role's turn limit. A second consecutive truncation stops the
 attempt, with progress review available for the Coder. Earlier completed

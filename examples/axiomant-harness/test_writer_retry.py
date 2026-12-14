@@ -66,12 +66,15 @@ class WriterRetryTest(unittest.TestCase):
             sent = []
             appended = []
 
-            def append_call(call_id):
+            def append_call(call_id, text=None):
                 return {"tool_calls": [{"id": call_id, "function": {"name": "append_test",
-                        "arguments": json.dumps({"path": "tests/t.js", "text": call_id})}}]}
+                        "arguments": json.dumps({"path": "tests/t.js", "text": text or call_id})}}]}
 
+            larger_section = "ä" * 601
             replies = iter([ModelOutputLimit("length"), append_call("first"), ModelOutputLimit("length"),
-                            append_call("second"), {"content": "done"}])
+                            append_call("second"), ModelOutputLimit("length"),
+                            append_call("oversized-recovery", larger_section),
+                            append_call("regular", larger_section), {"content": "done"}])
 
             def request(role, turn, body):
                 sent.append(body)
@@ -87,8 +90,8 @@ class WriterRetryTest(unittest.TestCase):
                                 lambda path, text: appended.append(text) or "appended"),
             }
             self.assertEqual(agent.run("test-engineer", {}, tools), "done")
-            self.assertEqual(appended, ["first", "second"])
-            for index in (1, 3):
+            self.assertEqual(appended, ["first", "second", larger_section])
+            for index in (1, 3, 5):
                 self.assertEqual(sent[index]["reasoning_effort"], "none")
                 self.assertEqual(sent[index]["tool_choice"]["function"]["name"], "append_test")
                 self.assertEqual([item["function"]["name"] for item in sent[index]["tools"]], ["append_test"])
