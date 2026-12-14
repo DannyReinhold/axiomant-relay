@@ -3,12 +3,22 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
-from harness import PlannerEscalation, VerificationEnvironmentError, Workspace, implementation
+from harness import PlannerEscalation, VerificationEnvironmentError, Workspace, gate_context, implementation
 
 
 class VerificationTest(unittest.TestCase):
     def setUp(self):
         self.workspace = Workspace(Path("workspace"), "node:22-bookworm-slim", ["node", "--test", "tests/game.test.js"])
+
+    def test_tap_gate_summary_keeps_assertion_evidence_and_full_log(self):
+        log = ("not ok 2 - moves\n  ---\n  location: 'test.js:4'\n  error: 'movement missing'\n"
+               "  expected: 4\n  actual: 0\n  stack: " + "x" * 2000 + "\n  ...\nok 3 - renders\n")
+        tools = {}
+        result = gate_context({"exitCode": 1, "log": log}, tools)
+        self.assertEqual(result["failures"], [{"test": "not ok 2 - moves", "location": "'test.js:4'",
+                                             "error": "'movement missing'", "expected": "4", "actual": "0"}])
+        self.assertEqual(tools["read_gate_log"][1](), log)
+        self.assertNotIn("stack", result["log"])
 
     def test_preflight_missing_node_stops_before_agent_call(self):
         agent = Mock()
@@ -62,7 +72,7 @@ class CoderGateTest(unittest.TestCase):
         def run(role, context, tools, *, stop_after=None, on_call_limit=None):
             self.roles.append(role)
             if role in ("test-reviewer", "reviewer"):
-                self.assertEqual(set(tools), {"list_files", "read_file", "read_diff", "submit_verdict"})
+                self.assertEqual(set(tools), {"list_files", "read_file", "read_file_lines", "read_diff", "submit_verdict"})
                 self.assertEqual(stop_after, "submit_verdict")
                 code = context["verificationGate"]["exitCode"]
                 if role == "reviewer":
@@ -155,7 +165,7 @@ class CoderGateTest(unittest.TestCase):
             if role == "coder":
                 self.assertIsNone(on_call_limit(observed, 6))
             elif role == "progress-reviewer":
-                self.assertEqual(set(tools), {"list_files", "read_file", "read_diff", "submit_progress_verdict"})
+                self.assertEqual(set(tools), {"list_files", "read_file", "read_file_lines", "read_diff", "submit_progress_verdict"})
                 self.assertEqual(context["recentCalls"], observed)
                 self.assertEqual(stop_after, "submit_progress_verdict")
                 tools["submit_progress_verdict"][1](decision="continue", findings="Recent patch applied successfully")

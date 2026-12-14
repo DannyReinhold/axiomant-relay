@@ -191,22 +191,40 @@ class Workspace:
         return "Patch applied and path gate passed"
 
     def append_test(self, path, text, base, allowed, forbidden):
+        if not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > 1200:
+            raise ValueError("Append a single small section of at most 1200 UTF-8 bytes")
+        return self.edit_text(path, "", text, base, allowed, forbidden, append=True)
+
+    def edit_text(self, path, old_text, new_text, base, allowed, forbidden, *, append=False):
         if (not isinstance(path, str) or not re.fullmatch(r"[A-Za-z0-9_./-]+", path)
                 or any(part.casefold() in ("", ".", "..", ".git") for part in path.split("/"))):
-            raise ValueError("Provide a simple repository-relative test path")
+            raise ValueError("Provide a simple repository-relative file path")
         if not matches(path, allowed) or matches(path, forbidden):
             raise ValueError(f"Path gate denied {path}")
-        if not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > 1200 or "\x00" in text:
-            raise ValueError("Append a single small section of at most 1200 UTF-8 bytes")
+        if any(not isinstance(value, str) or "\x00" in value or "\r" in value for value in (old_text, new_text)):
+            raise ValueError("Provide plain text with LF line endings")
         staged = self.git("ls-files", "--stage", "--", path)
         old = ""
         if staged:
             if len(staged.splitlines()) != 1 or staged.split()[0] not in ("100644", "100755"):
-                raise ValueError("Only ordinary staged files can be appended")
-            old = self.git("show", f":{path}")
-            if "\x00" in old or (old and not old.endswith("\n")):
-                raise ValueError("Use apply_patch for files without a final newline or with binary data")
-        new = old + (text if text.endswith("\n") else text + "\n")
+                raise ValueError("Only ordinary staged files can be edited")
+            raw = subprocess.check_output(["git", "-C", str(self.path), "show", f":{path}"], timeout=30)
+            old = raw.decode("utf-8")
+            if "\x00" in old or "\r" in old or (old and not old.endswith("\n")):
+                raise ValueError("Use apply_patch for binary files or files without a final newline")
+        if append or (not staged and not old_text):
+            new = old + new_text
+        elif not staged:
+            raise ValueError(f"{path} does not exist in the index")
+        else:
+            position = old.find(old_text)
+            if not old_text or position < 0 or old.find(old_text, position + 1) >= 0:
+                raise ValueError("old_text must match exactly once in the staged file; read_file_lines for context")
+            new = old.replace(old_text, new_text, 1)
+        if new and not new.endswith("\n"):
+            new += "\n"
+        if old == new:
+            raise ValueError("The edit would make no change")
 
         def lines(value):
             return [line + "\n" for line in value[:-1].split("\n")] if value else []
@@ -322,7 +340,7 @@ class Agent:
                         progress.activity("received tool calls", output=True)
         except KeyboardInterrupt:
             trace_phase("model.cancelled", elapsedSeconds=round(time.monotonic() - started, 3),
-                        phase=progress.phase)
+                        phase=progress.phase, partialOutput=progress.partial_output)
             raise
         except (OSError, HTTPException, ValueError, KeyError, IndexError, TypeError, ModelError) as error:
             elapsed = round(time.monotonic() - started, 3)
@@ -346,7 +364,8 @@ class Agent:
                 reason = str(error)
             else:
                 reason = type(error).__name__
-            trace_phase("model.failed", elapsedSeconds=elapsed, phase=progress.phase, reason=reason)
+            trace_phase("model.failed", elapsedSeconds=elapsed, phase=progress.phase, reason=reason,
+                        partialOutput=progress.partial_output)
             error_type = ModelOutputLimit if isinstance(error, ModelOutputLimit) else ModelError
             raise error_type(f"{label} {reason} after {elapsed:.1f}s ({progress.phase})") from error
 
@@ -376,7 +395,8 @@ class Agent:
         definitions = [definition for definition, _ in tools.values()]
         short_patch_retries = 0
         recovering_writer = False
-        recovery_tool = "append_test" if role == "test-engineer" and "append_test" in tools else "apply_patch"
+        recovery_tool = next((name for name in ("append_test", "edit_text", "apply_patch") if name in tools),
+                             "apply_patch")
         call_limit = self.model_call_budget or (24 if role in WRITER_ROLES else 16)
         extra_calls = min(6, call_limit) if on_call_limit else 0
         recent_calls = []
@@ -442,7 +462,13 @@ class Agent:
                 short_patch_retries += 1
                 recovering_writer = True
                 guidance = SHORT_PATCH_RETRY
-                if recovery_tool == "append_test":
+                if recovery_tool == "edit_text":
+                    guidance = (
+                        "The last response was interrupted before any of its tools ran. Keep earlier changes. "
+                        "Use edit_text for one small change with at most 1800 UTF-8 bytes of old_text and new_text "
+                        "combined. For a new file use empty old_text. Do not write a preamble."
+                    )
+                elif recovery_tool == "append_test":
                     guidance = (
                         "The last response was cut off before any of its tools ran. Keep earlier changes. "
                         "Use append_test for exactly one small complete test or helper, at most 1200 UTF-8 bytes. "
@@ -486,6 +512,12 @@ class Agent:
                         patch = arguments.get("patch")
                         if not isinstance(patch, str) or len(patch.encode("utf-8")) > 1800:
                             raise ValueError("Recovery patch must be a complete diff of at most 1800 UTF-8 bytes")
+                    if bounded_recovery and name == "edit_text":
+                        values = [arguments.get(key) for key in ("old_text", "new_text")]
+                        if any(not isinstance(value, str) for value in values) or sum(
+                            len(value.encode("utf-8")) for value in values
+                        ) > 1800:
+                            raise ValueError("Recovery edit must contain at most 1800 UTF-8 bytes of text")
                     output = active_tools[name][1](**arguments)
                 except (KeyError, TypeError, ValueError, OSError, ModelError, subprocess.SubprocessError) as error:
                     output = {"error": str(error)}
@@ -509,14 +541,31 @@ class Agent:
 
 
 def read_tools(workspace, base):
-    def read(path):
+    def staged_text(path):
         if not path or path.startswith("/") or ".." in PurePosixPath(path).parts:
             raise ValueError("Use a repository-relative path")
-        return workspace.git("show", f":{path}")[:MAX_TEXT]
+        try:
+            return workspace.git("show", f":{path}")
+        except subprocess.CalledProcessError:
+            raise ValueError(f"{path} is unavailable in the Git index; use list_files") from None
+
+    def read_lines(path, start_line, line_count):
+        try:
+            start, count = int(start_line), int(line_count)
+        except (ValueError, TypeError):
+            raise ValueError("Provide integer line numbers") from None
+        if start < 1 or not 1 <= count <= 100:
+            raise ValueError("Start at line 1 or later and request 1 to 100 lines")
+        lines = staged_text(path).split("\n")
+        return {"startLine": start, "totalLines": len(lines), "text": "\n".join(
+            lines[start - 1:start - 1 + count])[:6000]}
 
     return {
         "list_files": (tool("list_files", "List tracked files"), lambda: workspace.git("ls-files")[:MAX_TEXT]),
-        "read_file": (tool("read_file", "Read a file from the current Git index, including staged changes", "path"), read),
+        "read_file": (tool("read_file", "Read a file from the current Git index, including staged changes", "path"),
+                      lambda path: staged_text(path)[:MAX_TEXT]),
+        "read_file_lines": (tool("read_file_lines", "Read a bounded line range from the Git index",
+                                 "path", "start_line", "line_count"), read_lines),
         "read_diff": (tool("read_diff", "Read the staged diff against the input commit"),
                       lambda: workspace.git("diff", "--cached", "--no-ext-diff", "--no-textconv", base)[:MAX_TEXT]),
     }
@@ -658,6 +707,22 @@ def gate_context(result, tools):
         tool("read_gate_log", "Read the recorded verification log without rerunning the check"),
         lambda: log,
     )
+    failures = []
+    current_failure = None
+    for line in log.splitlines():
+        if line.startswith("not ok "):
+            if len(failures) == 6:
+                break
+            current_failure = {"test": line[:240]}
+            failures.append(current_failure)
+        elif line.startswith("ok "):
+            current_failure = None
+        elif current_failure is not None:
+            field, sep, value = line.strip().partition(":")
+            if sep and field in ("location", "error", "expected", "actual"):
+                current_failure.setdefault(field, value.strip()[:240])
+    if failures:
+        return {**result, "failures": failures, "log": "Use read_gate_log for the full verification log."}
     return {**result, "log": log[:600] + "\n[Middle omitted; use read_gate_log.]\n" + log[-1200:]}
 
 
@@ -696,6 +761,11 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         tools["apply_patch"] = (
             tool("apply_patch", "Apply a unified diff against current staged content; after a context mismatch, read_file before retrying", "patch"),
             lambda patch: workspace.apply(patch, base, allowed, forbidden),
+        )
+        tools["edit_text"] = (
+            tool("edit_text", "Create a new file with empty old_text, or replace a unique exact text fragment "
+                 "in an existing file. Supply plain text, without diff markers.", "path", "old_text", "new_text"),
+            lambda path, old_text, new_text: workspace.edit_text(path, old_text, new_text, base, allowed, forbidden),
         )
         if role == "test-engineer":
             tools["append_test"] = (

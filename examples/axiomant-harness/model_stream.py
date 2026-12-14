@@ -112,6 +112,7 @@ class Progress:
         self.first_at = None
         self.text_started = None
         self.text_chars = 0
+        self.partial_output = {}
         self.prompt_estimate = prompt_estimate
         if prompt_estimate is None and prompt_chars is not None:
             self.prompt_estimate = math.ceil(prompt_chars / 4)
@@ -156,6 +157,7 @@ class Progress:
         with self.lock:
             self.last_activity = time.monotonic()
             self.phase = "receiving model output"
+            self.partial_output[channel] = (self.partial_output.get(channel, "") + fragment)[-800:]
             self.record_first()
             if self.streaming:
                 if self.text_started is None:

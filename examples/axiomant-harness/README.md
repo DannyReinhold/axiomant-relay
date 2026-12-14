@@ -221,12 +221,21 @@ traces and accepted artifacts. An already approved ticket can be supplied
 with `--ticket` to skip chat.
 
 If a writing role hits the provider output limit, the recovery request offers
-one write tool: `append_test` for the Test Engineer, or `apply_patch` for other
-writers. The harness requests disabled thinking where supported. Recovery
-patches are capped at 1800 UTF-8 bytes. After a successful recovery the role
+one write tool. The Test Engineer uses `append_test` and the Coder uses
+`edit_text`. To create a file, submit empty `old_text`. To change a staged
+file, submit an exact text fragment that occurs once. The harness generates
+the diff and applies the same path gate as for `apply_patch`. Use
+`read_file_lines` to fetch the lines around a specific failure. The harness
+requests disabled thinking where supported and limits recovery edits to
+1800 UTF-8 bytes (1200 for `append_test`). After a successful recovery the role
 continues with its normal tools. Up to three separated recoveries are possible
 within the role's turn limit. A second consecutive truncation stops the
-attempt. Earlier completed tool calls remain in effect during recovery.
+attempt, with progress review available for the Coder. Earlier completed
+tool calls remain in effect during recovery. The trace records up to 800
+characters from each text channel when a model request fails or is cancelled.
+For long Node TAP verification logs, the next role receives a summary of the
+failed tests with their assertion details. The full log remains available
+through `read_gate_log`.
 
 Git recounts hunk line counts while still checking patch context and write
 scope. Writing roles default to 24 model calls per invocation; other roles

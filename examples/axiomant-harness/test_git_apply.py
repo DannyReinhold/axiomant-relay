@@ -53,6 +53,17 @@ class GitApplyTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "1200"):
             self.workspace.append_test(path, "x" * 1201, base, ["tests"], [])
 
+    def test_edit_creates_and_replaces_exact_text_inside_allowed_paths(self):
+        path = "notes/new.txt"
+        allowed = [self.path, "notes"]
+        self.workspace.edit_text(path, "", "aaa\nbeta", self.base, allowed, [])
+        self.workspace.edit_text(path, "beta", "γ", self.base, allowed, [])
+        with self.assertRaisesRegex(ValueError, "exactly once"):
+            self.workspace.edit_text(path, "aa", "b", self.base, allowed, [])
+        with self.assertRaisesRegex(ValueError, "Path gate denied"):
+            self.workspace.edit_text(path, "aaa", "b", self.base, allowed, ["notes"])
+        self.assertEqual(self.workspace.git("show", f":{path}"), "aaa\nγ\n")
+
     def test_unborn_repository_gets_reusable_private_baseline(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
