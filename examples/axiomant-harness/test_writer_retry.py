@@ -177,3 +177,32 @@ class WriterRetryTest(unittest.TestCase):
                         body = request.call_args_list[3].args[2]
                         self.assertEqual(body["tool_choice"]["function"]["name"], "apply_patch")
                         self.assertEqual(body["reasoning_effort"], "none")
+
+    def test_progress_extension_retries_interrupted_edit_with_shorter_context(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"RELAY_MODEL_ENDPOINT": "http://127.0.0.1:1"}
+        ), contextlib.redirect_stdout(io.StringIO()):
+            agent = Agent("fixture", Path(directory) / "trace.jsonl", plain=True)
+            edit = {"tool_calls": [{"id": "edit", "function": {
+                "name": "edit_text", "arguments": json.dumps({"path": "index.html", "old_text": "",
+                                                             "new_text": "<!doctype html>"})
+            }}]}
+            writes = []
+            tools = {
+                "apply_patch": (tool("apply_patch", "Apply patch", "patch"), lambda patch: "applied"),
+                "edit_text": (tool("edit_text", "Edit file", "path", "old_text", "new_text"),
+                              lambda path, old_text, new_text: writes.append(path) or "applied"),
+            }
+            responses = [patch_call("one", "first"), *[ModelOutputLimit("length")] * 3, edit, {"content": "done"}]
+            with patch.object(agent, "request", side_effect=responses) as request:
+                self.assertEqual(agent.run("coder", {"ticket": {"id": "PAC-1"}}, tools,
+                                           on_call_limit=lambda *_: None), "done")
+                compact = request.call_args_list[4].args[2]
+                self.assertEqual(compact["tool_choice"]["function"]["name"], "edit_text")
+                self.assertEqual(compact["reasoning_effort"], "none")
+                self.assertIn("PAC-1", compact["messages"][1]["content"])
+                self.assertIn("only a small scaffold", compact["messages"][2]["content"])
+                self.assertNotIn("tool", [item["role"] for item in compact["messages"]])
+                resumed = request.call_args_list[5].args[2]
+                self.assertIn("tool", [item["role"] for item in resumed["messages"]])
+            self.assertEqual(writes, ["index.html"])

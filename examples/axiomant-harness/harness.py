@@ -403,6 +403,8 @@ class Agent:
         turn = 0
         budget_end = call_limit
         extension_granted = False
+        compact_recovery = False
+        used_compact_recovery = False
         while True:
             if turn == budget_end:
                 if not on_call_limit or extension_granted:
@@ -420,7 +422,16 @@ class Agent:
             active_tools = {recovery_tool: tools[recovery_tool]} if recovering_writer else tools
             active_definitions = [tools[recovery_tool][0]] if recovering_writer else definitions
             selected = self.budget.tool_context(messages, active_definitions)
-            if selected is not messages:
+            if compact_recovery:
+                recent_results = [result for call in recent_calls for result in call["toolResults"]][-4:]
+                selected = [*messages[:2], {"role": "user", "content": (
+                    "The last recovery was interrupted. Existing staged edits still apply. "
+                    "Use the ticket and these recent tool outcomes for one minimal edit. "
+                    "For a new file, create only a small scaffold; do not generate the whole implementation. "
+                    "If you lack exact context for an existing file, report that rather than guessing. "
+                    "Recent outcomes: " + dump(recent_results)
+                )}]
+            elif selected is not messages:
                 self.event(role, "context.compacted", {"turn": turn,
                            "beforeTokens": self.budget.estimate(messages, active_definitions),
                            "afterTokens": self.budget.estimate(selected, active_definitions)})
@@ -444,8 +455,14 @@ class Agent:
                                 if key not in ("tool_choice", "reasoning_effort")}
                     self.event(role, "model.recovery_provider_fallback", {"turn": turn})
                     message = self.request(role, turn, fallback)
-            except ModelOutputLimit:
+            except ModelOutputLimit as error:
                 observation["truncated"] = True
+                if (extension_granted and recovering_writer and recovery_tool == "edit_text"
+                        and not used_compact_recovery and turn < budget_end):
+                    used_compact_recovery = compact_recovery = True
+                    self.event(role, "model.retry_compact_edit", {"afterTurn": turn, "reason": str(error)})
+                    self.terminal.status(role, "Recovery interrupted. Retrying once with a shorter edit context.")
+                    continue
                 can_retry = (not recovering_writer and short_patch_retries < 3
                              and role in WRITER_ROLES and recovery_tool in tools and turn < budget_end)
                 if not can_retry:
@@ -453,8 +470,9 @@ class Agent:
                         raise
                     if extension_granted:
                         raise CoderProgressEscalation(
-                            f"Coder output was cut off on call {turn} and could not recover during its extension."
-                        )
+                            f"Coder output was cut off on call {turn} and could not recover during its extension. "
+                            f"Last model error: {error}"
+                        ) from error
                     budget_end = turn
                     self.terminal.status(role, "Output cut off. Asking for a progress review before continuing.")
                     if recovery_tool not in tools or recovering_writer:
@@ -485,8 +503,11 @@ class Agent:
             if bounded_recovery:
                 calls = message.get("tool_calls") or []
                 if len(calls) != 1 or calls[0]["function"]["name"] != recovery_tool:
-                    raise ModelError(f"The provider did not return the required single {recovery_tool} recovery call.")
-                recovering_writer = False
+                    reason = f"The provider did not return the required single {recovery_tool} recovery call."
+                    if compact_recovery:
+                        raise CoderProgressEscalation(reason)
+                    raise ModelError(reason)
+                compact_recovery = recovering_writer = False
             messages.append({"role": "assistant", **message})
             if not message.get("tool_calls"):
                 return message.get("content") or ""
