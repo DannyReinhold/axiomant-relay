@@ -16,6 +16,19 @@ class ModelOutputLimit(ModelError):
     """The provider truncated a model response."""
 
 
+class RepeatedModelOutput(ModelOutputLimit):
+    """The harness truncated a repetitive response."""
+
+
+def repeats_recent_lines(text):
+    lines = [line.strip() for line in text[-8192:].split("\n")[:-1] if line.strip()]
+    for size in (1, 2, 3):
+        block = lines[-size:]
+        if sum(map(len, block)) >= 80 and lines[-4 * size:] == block * 4:
+            return True
+    return False
+
+
 def check_finish_reason(reason):
     if reason == "length":
         raise ModelOutputLimit("Provider returned finish_reason=length")
@@ -35,7 +48,7 @@ def sse_events(response):
             data.append(line[5:].removeprefix(" "))
 
 
-def read_stream(response, progress):
+def read_stream(response, progress, *, stop_on_repetition=False):
     message = {}
     calls = {}
     usage = None
@@ -60,6 +73,8 @@ def read_stream(response, progress):
             if fragment:
                 progress.delta(key, fragment)
                 message[key] = message.get(key, "") + fragment
+                if stop_on_repetition and "\n" in fragment and repeats_recent_lines(message[key]):
+                    raise RepeatedModelOutput("Harness stopped a repeated block of model text")
         if delta.get("tool_calls"):
             progress.activity("receiving tool calls", output=True)
         for fragment in delta.get("tool_calls") or []:

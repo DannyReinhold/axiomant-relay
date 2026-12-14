@@ -17,7 +17,7 @@ from urllib.request import Request, urlopen
 import uuid
 
 from chat_input import ChatInput
-from model_stream import ModelError, ModelOutputLimit, Progress, check_finish_reason, read_stream
+from model_stream import ModelError, ModelOutputLimit, Progress, RepeatedModelOutput, check_finish_reason, read_stream
 from context_budget import ContextBudget, compact_history, dump
 from execution_plan import confirm_execution, execution_project, validated_execution_plan
 from terminal import Terminal, clean
@@ -302,7 +302,7 @@ class Agent:
                 progress.status(f"response headers after {elapsed:.1f}s")
                 if response.headers.get_content_type() == "text/event-stream":
                     progress.streaming = True
-                    message, usage = read_stream(response, progress)
+                    message, usage = read_stream(response, progress, stop_on_repetition=role == "coder")
                 else:
                     result = json.load(response)
                     choice = result["choices"][0]
@@ -336,6 +336,8 @@ class Agent:
                     reason += "; use --thinking-level provider if the endpoint rejects reasoning_effort"
                 if self.stream:
                     reason += "; try --no-stream if streaming is unsupported"
+            elif isinstance(error, RepeatedModelOutput):
+                reason = str(error)
             elif isinstance(error, ModelOutputLimit):
                 reason = (f"{error} (requested output limit: {body['max_tokens']} tokens). "
                           "Ask for a shorter draft or increase --response-reserve for regular model turns. "

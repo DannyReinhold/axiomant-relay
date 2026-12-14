@@ -3,7 +3,7 @@ import io
 import json
 import unittest
 
-from model_stream import ModelError, ModelOutputLimit, Progress, read_stream
+from model_stream import ModelError, ModelOutputLimit, Progress, RepeatedModelOutput, read_stream
 from terminal import Terminal
 
 
@@ -45,6 +45,22 @@ class StreamingTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), Progress("planner #1", 10, True, lambda _: None) as progress:
             with self.assertRaises(ModelOutputLimit):
                 read_stream(chunks, progress)
+
+    def test_repeated_coder_text_stops_stream_before_later_tool_calls(self):
+        block = ("Rate limit message that the model repeats without making a real HTTP request.\n\n"
+                 "WebSearch is unavailable.\n")
+        for channel in ("content", "reasoning_content"):
+            with self.subTest(channel=channel), contextlib.redirect_stdout(io.StringIO()), Progress(
+                "coder #4", 10, False, lambda _: None
+            ) as progress:
+                prefix = "A normal start.\n" + block * 4
+
+                def stream():
+                    yield from events(*(delta({channel: prefix[i:i + 17]}) for i in range(0, len(prefix), 17)))
+                    self.fail("Repeated output must stop consumption before the next event")
+
+                with self.assertRaises(RepeatedModelOutput):
+                    read_stream(stream(), progress, stop_on_repetition=True)
 
     def test_incomplete_stream_never_yields_tool_calls(self):
         chunks = events(delta({"tool_calls": [{"index": 0, "id": "partial"}]}))
