@@ -764,6 +764,20 @@ def gate_context(result, tools):
     return {**result, "log": log[:600] + "\n[Middle omitted; use read_gate_log.]\n" + log[-1200:]}
 
 
+def legacy_recovery_stage(workflow):
+    """Recognize budget escalations saved before Planner recovery existed."""
+    if workflow["stage"] != "planner-escalation" or workflow.get("plannerRecoveryUsed"):
+        return None
+    escalation = workflow["escalation"]
+    findings = escalation["findings"]
+    if findings.startswith("Test repair budget exhausted."):
+        return "test-engineer" if escalation["source"] in ("test-gate", "test-reviewer") else "test-repair"
+    if findings.startswith(("Verification gate still failing after three Coder attempts.",
+                            "Implementation repair budget exhausted.")):
+        return "coder"
+    return None
+
+
 def implementation(agent, workspace, initial, project, ticket, *, resume=None, save_checkpoint=None,
                    workflow="classic"):
     started = time.monotonic()
@@ -1003,35 +1017,89 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         if save_checkpoint:
             save_checkpoint(state.copy())
 
-    def escalate(source, findings, result=None, *, code_findings=None):
+    def escalate(source, findings, result=None, *, code_findings=None, retry_stage=None):
         escalation = {"source": source, "findings": findings, "verificationGate": result}
         code_findings = code_findings or state.get("reviewCodeFindings")
         if code_findings:
             escalation["codeFindings"] = code_findings
+        if retry_stage and not direct and not state.get("plannerRecoveryUsed"):
+            advance("planner-recovery", recoveryStage=retry_stage, escalation=escalation)
+            agent.event("harness", "workflow.recovery_requested", {**run_info, "commit": state["head"], **escalation})
+            return
         advance("planner-escalation", escalation=escalation)
         agent.event("harness", "workflow.escalated", {"ticket": ticket["id"], "commit": state["head"], **escalation})
         raise PlannerEscalation(findings)
 
     def repair_tests(source, feedback, result):
-        if state["testAttempts"] >= 3:
+        if state["testAttempts"] >= 3 or state.get("plannerRecoveryTarget") == "test-engineer":
             escalate(source, "Test repair budget exhausted. " +
-                     (feedback if isinstance(feedback, str) else "See the failed gate result."), result)
+                     (feedback if isinstance(feedback, str) else "See the gate result."), result,
+                     retry_stage="test-engineer")
+            return
         advance("test-engineer", feedback=feedback)
 
     def repair_approved_tests(source, findings, result, *, code_findings=None):
-        if state["testAttempts"] >= 3:
-            escalate(source, "Test repair budget exhausted. " + findings, result,
-                     code_findings=code_findings)
         updates = {}
         if code_findings:
             updates = {"reviewCodeFindings": code_findings, "codeRepairRequired": True}
+        if state["testAttempts"] >= 3 or state.get("plannerRecoveryTarget") == "test-repair":
+            state.update(updates)
+            escalate(source, "Test repair budget exhausted. " + findings, result,
+                     code_findings=code_findings, retry_stage="test-repair")
+            return
         advance("test-repair", feedback={"source": source, "findings": findings, **result}, **updates)
 
     def repair_coder(result):
         if state["coderAttempts"] >= 3:
-            escalate("coder-gate", "Verification gate still failing after three Coder attempts.", result)
+            escalate("coder-gate", "Verification gate still failing after three Coder attempts.", result,
+                     retry_stage="coder")
+            return
         agent.terminal.status("Coder", f"Retrying failed checks ({3 - state['coderAttempts']} repair attempts left)")
         advance("coder", feedback={"source": "verificationGate", **result})
+
+    def recover():
+        escalation = state["escalation"]
+        stage = state["recoveryStage"]
+        destinations = {"test-engineer": stage} if stage != "coder" else {"coder": "coder"}
+        if stage == "coder" and owner.get("tests"):
+            destinations["test-engineer"] = "test-repair"
+        verdict = {}
+
+        def submit(decision, guidance):
+            if decision not in {*destinations, "operator"}:
+                raise ValueError(f"Choose one of {sorted(destinations)} or operator")
+            if not isinstance(guidance, str) or not guidance.strip() or len(guidance) > 1600:
+                raise ValueError("Provide scoped instructions or a specific operator question within 1600 characters")
+            verdict.update(decision=decision, guidance=guidance.strip())
+            return "Recovery decision recorded"
+
+        tools = read_tools(workspace, initial)
+        evidence = escalation["verificationGate"]
+        recovery_context = {**context, "commit": state["head"], "source": escalation["source"],
+                            "findings": escalation["findings"], "availableRoles": list(destinations),
+                            "verificationGate": gate_context(evidence, tools) if isinstance(evidence, dict) else evidence}
+        tools["submit_recovery"] = (
+            tool("submit_recovery", "Authorize one scoped retry for an available role, or ask the operator.",
+                 "decision", "guidance"), submit,
+        )
+        try:
+            agent.run("planner-recovery", recovery_context, tools, stop_after="submit_recovery")
+        except ModelError as error:
+            verdict.update(decision="operator", guidance=f"Planner could not decide: {error}")
+        if not verdict:
+            verdict.update(decision="operator", guidance="Planner supplied no recovery decision.")
+        event = {**run_info, "commit": state["head"], **verdict}
+        agent.event("planner-recovery", "workflow.recovery_decided", event)
+        state.update(plannerRecoveryUsed=True, plannerRecoveryDecision=verdict)
+        if verdict["decision"] == "operator":
+            escalate(escalation["source"], escalation["findings"] + "\n\nPlanner: " + verdict["guidance"], evidence)
+        agent.terminal.result("Planner", f"RETRY {verdict['decision'].upper()}", verdict["guidance"],
+                              accent="yellow", markdown=True)
+        destination = destinations[verdict["decision"]]
+        advance(destination, plannerRecoveryTarget=destination, feedback={
+            **(evidence or {}), "source": "plannerRecovery", "findings": escalation["findings"],
+            "plannerGuidance": verdict["guidance"],
+        })
 
     while True:
         stage = state["stage"]
@@ -1041,8 +1109,13 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                         {**run_info, "commit": head, "activeSeconds": round(time.monotonic() - started, 3)})
             return head
         if stage == "planner-escalation":
-            raise PlannerEscalation(state["escalation"]["findings"])
-        if stage == "bootstrap":
+            legacy_stage = legacy_recovery_stage(state) if not direct else None
+            if not legacy_stage:
+                raise PlannerEscalation(state["escalation"]["findings"])
+            advance("planner-recovery", recoveryStage=legacy_stage)
+        elif stage == "planner-recovery":
+            recover()
+        elif stage == "bootstrap":
             commit, _, _ = write("bootstrap", head, owner["implementation"], (), state["feedback"])
             advance("bootstrap-gate", head=commit)
         elif stage == "bootstrap-gate":
@@ -1064,7 +1137,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             if verdict["decision"] == "approve":
                 approved_tests = {"commit": head, "findings": verdict["findings"][:1600],
                                   "report": state["report"][:1600]}
-                advance("coder", testCommit=head, approvedTests=approved_tests, feedback="")
+                advance("coder", testCommit=head, approvedTests=approved_tests, plannerRecoveryTarget=None, feedback="")
             elif verdict["decision"] == "escalate":
                 escalate(stage, verdict["findings"], result)
             else:
@@ -1130,10 +1203,10 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 approved_tests = {"commit": head, "findings": verdict["findings"][:1600],
                                   "report": state["testRepairReport"][:1600]}
                 if result["exitCode"] == 0 and not state.get("codeRepairRequired"):
-                    advance("reviewer", testCommit=head, approvedTests=approved_tests)
+                    advance("reviewer", testCommit=head, approvedTests=approved_tests, plannerRecoveryTarget=None)
                 else:
                     advance("coder", testCommit=head, approvedTests=approved_tests,
-                            rejectedTestObjection=False, coderAttempts=0,
+                            rejectedTestObjection=False, coderAttempts=0, plannerRecoveryTarget=None,
                             feedback={"source": "mixedReview" if state.get("codeRepairRequired") else "verificationGate",
                                       **result})
             elif verdict["decision"] == "changes":
@@ -1160,7 +1233,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             elif verdict["decision"] == "mixed":
                 repair_approved_tests(stage, verdict["testFindings"], result, code_findings=verdict["codeFindings"])
             elif state["coderAttempts"] >= 3:
-                escalate(stage, "Implementation repair budget exhausted. " + verdict["findings"], result)
+                escalate(stage, "Implementation repair budget exhausted. " + verdict["findings"], result,
+                         retry_stage="coder")
             else:
                 advance("coder", feedback=verdict["findings"])
         else:
@@ -1329,6 +1403,7 @@ def main():
         return {key: {**entry["workflow"]["escalation"], "commit": entry["workflow"]["head"]}
                 for key, entry in workflow_checkpoints.items()
                 if entry["workflow"]["stage"] == "planner-escalation"
+                and (args.workflow == "direct" or not legacy_recovery_stage(entry["workflow"]))
                 and entry["identity"].get("workflow", "classic") == args.workflow
                 and drafts.get(key) == entry["identity"]["ticket"]}
 
@@ -1344,7 +1419,10 @@ def main():
                           and identity["repository"] == str(repository)
                           and identity.get("workflow", "classic") == args.workflow):
                 checkpoint = saved["workflow"]
-                detail.update(nextStage=checkpoint["stage"], checkpoint=checkpoint["head"])
+                next_stage = checkpoint["stage"]
+                if args.workflow != "direct" and legacy_recovery_stage(checkpoint):
+                    next_stage = "planner-recovery"
+                detail.update(nextStage=next_stage, checkpoint=checkpoint["head"])
                 if status == "draft":
                     detail["status"] = "resume available"
                 if checkpoint.get("feedback"):

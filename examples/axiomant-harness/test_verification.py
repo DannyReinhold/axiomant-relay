@@ -281,12 +281,52 @@ class CoderGateTest(unittest.TestCase):
         self.assertEqual(self.feedback[2], {"source": "verificationGate", "exitCode": 1, "log": "log 1"})
         self.assertEqual(self.workspace.verify.call_count, 3)
 
+    def test_planner_recovers_an_existing_test_budget_checkpoint_once(self):
+        for decision in ("test-engineer", "operator"):
+            with self.subTest(decision=decision):
+                self.agent.reset_mock()
+                self.workspace.reset_mock()
+                calls = []
+                saved = []
+                gate = {"exitCode": 1, "log": "missing ghosts seam"}
+                resume = {"stage": "planner-escalation", "head": "saved-tests", "testAttempts": 3,
+                          "coderAttempts": 0, "feedback": "",
+                          "escalation": {"source": "test-reviewer", "verificationGate": gate,
+                                         "findings": "Test repair budget exhausted. Use the fixed corner target."}}
+                self.workspace.verify.return_value = gate
+
+                def run(role, context, tools, **options):
+                    calls.append(role)
+                    if role == "planner-recovery":
+                        self.assertEqual(context["commit"], "saved-tests")
+                        self.assertEqual(context["availableRoles"], ["test-engineer"])
+                        self.assertNotIn("edit_text", tools)
+                        tools["submit_recovery"][1](decision=decision, guidance="Focus on corner targeting.")
+                    elif role == "test-engineer":
+                        self.assertEqual(context["feedback"]["plannerGuidance"], "Focus on corner targeting.")
+                    elif role == "test-reviewer":
+                        tools["submit_verdict"][1](decision="changes", findings="Still testing the wrong target.")
+                    return "handoff"
+
+                self.agent.run.side_effect = run
+                with self.assertRaisesRegex(PlannerEscalation, "Test repair budget exhausted"):
+                    implementation(self.agent, self.workspace, "base",
+                                   {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}},
+                                   {"id": "TICKET-1", "owner": "game"}, resume=resume, save_checkpoint=saved.append)
+                expected = ["planner-recovery", "test-engineer", "test-reviewer"] if decision == "test-engineer" else ["planner-recovery"]
+                self.assertEqual(calls, expected)
+                self.assertEqual(saved[0]["stage"], "planner-recovery")
+                self.assertEqual(saved[-1]["stage"], "planner-escalation")
+                self.assertTrue(saved[-1]["plannerRecoveryUsed"])
+                self.assertEqual(saved[-1]["plannerRecoveryDecision"]["decision"], decision)
+
     def test_persistently_red_coder_gate_escalates_after_two_repairs(self):
         saved = []
         with self.assertRaisesRegex(PlannerEscalation, "still failing after three Coder attempts"):
             self.implementation([1, 1, 1, 1], save_checkpoint=saved.append)
         self.assertEqual(self.roles.count("coder"), 3)
         self.assertNotIn("reviewer", self.roles)
+        self.assertEqual(self.roles[-1], "planner-recovery")
         self.assertEqual(saved[-1]["stage"], "planner-escalation")
 
     def test_green_test_gate_returns_to_test_engineer(self):

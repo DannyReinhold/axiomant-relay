@@ -400,3 +400,11 @@ result or checkpoint, `/apply` is enough. An unverified checkpoint can be
 applied for inspection. Run the command again when a newer stand is saved.
 The command applies a Git diff to the working tree, leaving the index
 and branch alone. It refuses to overwrite conflicting local edits.
+
+In the classic workflow, an exhausted test or code repair budget first goes
+to the Planner. It can authorize one scoped recovery per ticket run, or pause
+with a question for the operator. The checkpoint, verification evidence and
+Planner decision are retained. The selected role continues under the existing
+write scope, and the normal gates and reviews still apply. An existing
+checkpoint paused solely because its repair budget ran out can be resumed
+with `/approve ID` to take this recovery path.
