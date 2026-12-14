@@ -113,6 +113,57 @@ class CoderGateTest(unittest.TestCase):
         self.assertEqual(gate_events[-1]["workflow"], "direct")
         self.assertGreaterEqual(gate_events[-1]["activeSeconds"], 0)
 
+    def test_no_diff_test_objection_preserves_the_implementation_for_test_repair(self):
+        for decision in ("tests", "changes", "escalate"):
+            with self.subTest(decision=decision):
+                self.agent.reset_mock()
+                self.workspace.reset_mock()
+                self.workspace.verify.side_effect = [{"exitCode": 0, "log": "repaired fixture"}]
+                base, code = "original", "existing-implementation"
+                self.workspace.changes.side_effect = [[""], ["test.js"], ["test.js"]]
+                self.workspace.git.side_effect = lambda *args: "test-fix" if args == ("rev-parse", "HEAD") else ""
+                resume = {"stage": "coder", "head": code, "testCommit": "approved-tests",
+                          "report": "implementation handoff", "testAttempts": 1, "coderAttempts": 1,
+                          "feedback": {"source": "verificationGate", "exitCode": 1, "log": "recorder unreachable"}}
+                snapshots = []
+
+                def run(role, context, tools, *, stop_after=None, on_call_limit=None):
+                    mode = context.get("reviewMode")
+                    if mode == "test-objection":
+                        self.assertEqual(context["preceding"], "document lookup never returns the canvas stub")
+                        self.assertNotIn("edit_text", tools)
+                        tools["submit_verdict"][1](decision=decision, findings="reviewed fixture binding")
+                    elif role == "coder":
+                        if context["feedback"].get("reviewFindings"):
+                            raise RuntimeError("Coder received reviewer findings")
+                        self.assertIn("submit_test_objection", stop_after)
+                        tools["submit_test_objection"][1](evidence="document lookup never returns the canvas stub")
+                    elif role == "test-engineer":
+                        self.assertEqual(context["allowedPaths"], ["test.js"])
+                        self.assertEqual(context["feedback"]["findings"], "reviewed fixture binding")
+                    else:
+                        self.assertEqual(context["verificationGate"]["exitCode"], 0)
+                        tools["submit_verdict"][1](decision="approve", findings="checked corrected tests")
+                    return "handoff"
+
+                self.agent.run.side_effect = run
+                args = (self.agent, self.workspace, base,
+                        {"owners": {"game": {"tests": ["test.js"], "implementation": ["index.html"]}}},
+                        {"id": "TICKET-1", "owner": "game"})
+                if decision == "tests":
+                    self.assertEqual(implementation(*args, resume=resume, save_checkpoint=snapshots.append), "test-fix")
+                    self.workspace.gate.assert_any_call(code, ["test.js"], ["index.html"])
+                    self.assertEqual(snapshots[-1]["stage"], "complete")
+                elif decision == "changes":
+                    with self.assertRaisesRegex(RuntimeError, "Coder received"):
+                        implementation(*args, resume=resume, save_checkpoint=snapshots.append)
+                else:
+                    with self.assertRaisesRegex(PlannerEscalation, "recorder|canvas stub"):
+                        implementation(*args, resume=resume, save_checkpoint=snapshots.append)
+                    self.assertIn("reviewed fixture binding", snapshots[-1]["escalation"]["findings"])
+                self.assertEqual(snapshots[0]["head"], code)
+                self.assertEqual(snapshots[0]["stage"], "test-objection")
+
     def test_coder_and_final_reviewer_receive_approved_test_handoff(self):
         self.implementation([1, 0])
         calls = {call.args[0]: call for call in self.agent.run.call_args_list}

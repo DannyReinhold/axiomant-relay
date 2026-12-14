@@ -359,3 +359,24 @@ test-first workflow with role reviews. For timing, read the first
 verification for the current attempt to execute or resume the workflow,
 starting after planning and operator approval. Compare fresh runs for
 end-to-end implementation timing. Correlate checks via `runId`.
+
+## Disputing a failing test
+
+On a red implementation gate in the classic workflow, the Coder can submit
+`submit_test_objection` with the failing assertion and concrete evidence.
+This can be done without editing a file. The read-only Reviewer checks the
+objection. A confirmed fixture or test defect goes to the Test Engineer;
+a valid test goes back to the Coder; an unresolved conflict goes to the
+Planner. The ticket stays open and the prior implementation stays in Git.
+
+The Test Engineer repairs the test on the existing implementation commit.
+The harness checks the repaired suite against that implementation, and the
+Test Reviewer checks the assertions and fixture wiring. A green check still
+requires the final code review. If the test now exposes a genuine code defect,
+the Coder gets the new failure. Test repairs use their own attempt budget.
+
+Default budgets are 131072 context tokens and 65536 response tokens.
+With `--local`, the harness also requests an 8192-token llama.cpp
+`thinking_budget_tokens` budget. Override it with `--reasoning-budget`;
+use `--reasoning-budget -1` to omit the provider-specific field. The model
+server and chat template must support and honor it.

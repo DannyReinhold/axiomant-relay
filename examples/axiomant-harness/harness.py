@@ -25,7 +25,9 @@ from terminal import Terminal, clean
 
 PROMPTS = json.loads(Path(__file__).with_name("workflows.json").read_text(encoding="utf-8"))
 MAX_TEXT = 24000
-DEFAULT_RESPONSE_RESERVE = 4096
+DEFAULT_CONTEXT_WINDOW = 131072
+DEFAULT_RESPONSE_RESERVE = 65536
+DEFAULT_REASONING_BUDGET = 8192
 THINKING_LEVELS = ("none", "low", "medium", "high", "provider")
 WRITER_ROLES = {"bootstrap", "test-engineer", "coder"}
 SHORT_PATCH_RETRY = (
@@ -266,7 +268,7 @@ def tool(name, description, *parameters):
 
 
 class Agent:
-    def __init__(self, model, trace, *, timeout=180, stream=True, show_reasoning=True, plain=False, stream_usage=False, budget=None, thinking_level="low", model_call_budget=None):
+    def __init__(self, model, trace, *, timeout=180, stream=True, show_reasoning=True, plain=False, stream_usage=False, budget=None, thinking_level="low", model_call_budget=None, reasoning_budget=None):
         self.model = model
         self.trace = trace
         self.endpoint = os.environ["RELAY_MODEL_ENDPOINT"]
@@ -276,9 +278,10 @@ class Agent:
         self.stream_usage = stream_usage
         self.thinking_level = thinking_level
         self.model_call_budget = model_call_budget
+        self.reasoning_budget = reasoning_budget
         self.show_reasoning = show_reasoning
         self.terminal = Terminal(plain=plain)
-        self.budget = budget if budget is not None else ContextBudget(16384, DEFAULT_RESPONSE_RESERVE)
+        self.budget = budget if budget is not None else ContextBudget(DEFAULT_CONTEXT_WINDOW, DEFAULT_RESPONSE_RESERVE)
 
     def event(self, role, kind, value):
         with self.trace.open("a", encoding="utf-8") as log:
@@ -293,6 +296,10 @@ class Agent:
         body.setdefault("max_tokens", self.budget.reserve)
         if self.thinking_level != "provider":
             body.setdefault("reasoning_effort", self.thinking_level)
+        if self.reasoning_budget is not None:
+            effort = body.get("reasoning_effort")
+            reasoning_tokens = 0 if effort == "none" else min(self.reasoning_budget, body["max_tokens"])
+            body.setdefault("thinking_budget_tokens", reasoning_tokens)
         call_id = uuid.uuid4().hex
         headers = {"Content-Type": "application/json"}
         if self.key:
@@ -552,7 +559,7 @@ class Agent:
                     excerpt = result if len(result) <= 480 else result[:260] + " ... " + result[-200:]
                     observation["toolResults"].append({"tool": name, "failed": failed, "result": excerpt})
                     observation["toolResults"] = observation["toolResults"][-5:]
-                if name == stop_after and not failed:
+                if not failed and (name == stop_after or isinstance(stop_after, tuple) and name in stop_after):
                     return ""
                 messages.append({"role": "tool", "tool_call_id": tool_id, "content": json.dumps(output)})
         if on_call_limit:
@@ -802,6 +809,20 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             )
         tools["verify"] = (tool("verify", "Run the exact verification command from context.verification in the approved image"), verify)
         tools["submit_work"] = (tool("submit_work", "Finish this role with a concise handoff", "summary"), submit_work)
+        can_object = (role == "coder" and not direct and isinstance(feedback, dict)
+                      and feedback.get("exitCode", 0) != 0)
+        if can_object:
+            def submit_test_objection(evidence):
+                if not isinstance(evidence, str) or not evidence.strip() or len(evidence) > 1600:
+                    raise ValueError("Provide the failing test, relevant locations, and evidence within 1600 characters")
+                handoff["objection"] = evidence.strip()
+                return "Test objection recorded for review"
+
+            tools["submit_test_objection"] = (
+                tool("submit_test_objection", "End this attempt and request review of a red test believed defective. "
+                     "Cite the failing assertion, locations, and why correct code could fail.", "evidence"),
+                submit_test_objection,
+            )
         role_context = {**context, "allowedPaths": allowed,
                         "feedback": gate_context(feedback, tools) if isinstance(feedback, dict) else feedback}
         if approved_tests is not None:
@@ -846,24 +867,30 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                                   verdict["findings"], accent="green" if continues else "red", markdown=True)
             return verdict["findings"] if verdict["decision"] == "escalate" else None
 
-        run_options = {"stop_after": "submit_work"}
+        run_options = {"stop_after": ("submit_work", "submit_test_objection") if can_object else "submit_work"}
         if role == "coder" and not direct:
             run_options["on_call_limit"] = assess_progress
         report = agent.run(role, role_context, tools, **run_options)
         report = handoff.get("summary", report)
         workspace.gate(base, allowed, forbidden)
-        if not any(workspace.changes(base)):
+        changes = workspace.changes(base)
+        objection = handoff.get("objection")
+        if not any(changes):
+            if objection:
+                return base, report, objection
             raise ValueError(f"{role} produced no changes")
-        agent.event(role, "gate.passed", {"base": base, "paths": workspace.changes(base)})
+        agent.event(role, "gate.passed", {"base": base, "paths": changes})
         workspace.git("-c", "user.name=Relay Harness", "-c", "user.email=harness@localhost",
                       "-c", "core.hooksPath=/dev/null", "commit", "-m", f"{ticket['id']}: {role}")
-        return workspace.git("rev-parse", "HEAD").strip(), (report or "")[:1600]
+        return workspace.git("rev-parse", "HEAD").strip(), (report or "")[:1600], objection
 
-    def review(role, preceding, verified, *, base, head, approved_tests=None):
+    def review(role, preceding, verified, *, base, head, approved_tests=None, review_mode=None):
         verdict = {}
         valid = {"approve", "changes", "escalate"}
         if role == "reviewer":
             valid.add("tests")
+            if review_mode == "test-objection":
+                valid.remove("approve")
 
         def submit(decision, findings):
             if decision not in valid:
@@ -881,6 +908,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                         "diffBase": base, "reviewCommit": head}
         if approved_tests is not None:
             role_context["approvedTests"] = approved_tests
+        if review_mode is not None:
+            role_context["reviewMode"] = review_mode
         agent.run(role, role_context, tools, stop_after="submit_verdict")
         if not verdict:
             raise ValueError(f"{role} supplied no verdict")
@@ -946,6 +975,11 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                      (feedback if isinstance(feedback, str) else "See the failed gate result."), result)
         advance("test-engineer", feedback=feedback)
 
+    def repair_approved_tests(source, findings, result):
+        if state["testAttempts"] >= 3:
+            escalate(source, "Test repair budget exhausted. " + findings, result)
+        advance("test-repair", feedback={"source": source, "findings": findings, **result})
+
     def repair_coder(result):
         if state["coderAttempts"] >= 3:
             escalate("coder-gate", "Verification gate still failing after three Coder attempts.", result)
@@ -962,14 +996,14 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         if stage == "planner-escalation":
             raise PlannerEscalation(state["escalation"]["findings"])
         if stage == "bootstrap":
-            commit, _ = write("bootstrap", head, owner["implementation"], (), state["feedback"])
+            commit, _, _ = write("bootstrap", head, owner["implementation"], (), state["feedback"])
             advance("bootstrap-gate", head=commit)
         elif stage == "bootstrap-gate":
             if run_gate("bootstrap", head)["exitCode"] != 0:
                 raise ValueError("Build verification failed. See the trace.")
             advance("complete")
         elif stage == "test-engineer":
-            commit, report = write(stage, head, owner["tests"], (), state["feedback"])
+            commit, report, _ = write(stage, head, owner["tests"], (), state["feedback"])
             advance("test-gate", head=commit, report=report, testAttempts=state["testAttempts"] + 1)
         elif stage == "test-gate" or (stage == "test-reviewer" and "redGate" not in state):
             result = run_gate("test-engineer", head, state["testAttempts"], expect_red=True)
@@ -990,7 +1024,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 repair_tests(stage, verdict["findings"], result)
         elif stage == "coder":
             try:
-                commit, report = write(stage, head, owner["implementation"], all_tests, state["feedback"],
+                commit, report, objection = write(stage, head, owner["implementation"], all_tests, state["feedback"],
                                        state.get("approvedTests"))
             except CoderProgressEscalation as error:
                 workspace.gate(state["testCommit"], owner["implementation"], all_tests)
@@ -1003,7 +1037,56 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                     state["head"] = snapshot
                 escalate("progress-reviewer", str(error))
             workspace.gate(state["testCommit"], owner["implementation"], all_tests)
-            advance("coder-gate", head=commit, report=report, coderAttempts=state["coderAttempts"] + 1)
+            if objection:
+                evidence = {"coder": objection, "verificationGate": state["feedback"], "gateCommit": head}
+                agent.event("coder", "review.test_objection", {**run_info, "commit": commit, **evidence})
+                agent.terminal.result("Coder", "TEST OBJECTION", objection, accent="yellow", markdown=True)
+                advance("test-objection", head=commit, objection=evidence)
+            else:
+                advance("coder-gate", head=commit, report=report, rejectedTestObjection=False,
+                        coderAttempts=state["coderAttempts"] + 1)
+        elif stage == "test-objection":
+            evidence = state["objection"]
+            result = evidence["verificationGate"]
+            if evidence["gateCommit"] != head:
+                result = run_gate("test-objection", head)
+                if result["exitCode"] == 0:
+                    advance("reviewer", gate=result)
+                    continue
+            verdict = review("reviewer", evidence["coder"], result, base=state["testCommit"], head=head,
+                             approved_tests=state.get("approvedTests"), review_mode="test-objection")
+            if verdict["decision"] == "tests":
+                repair_approved_tests(stage, verdict["findings"], result)
+            elif verdict["decision"] == "changes" and not state.get("rejectedTestObjection"):
+                advance("coder", rejectedTestObjection=True,
+                        feedback={**result, "reviewFindings": verdict["findings"]})
+            else:
+                escalate(stage, f"Coder: {evidence['coder']}\nReviewer: {verdict['findings']}", result)
+        elif stage == "test-repair":
+            commit, report, _ = write("test-engineer", head, owner["tests"], owner["implementation"],
+                                      state["feedback"])
+            advance("test-repair-gate", head=commit, testRepairBase=head, testRepairReport=report,
+                    testAttempts=state["testAttempts"] + 1)
+        elif stage == "test-repair-gate":
+            result = run_gate("test-repair", head, state["testAttempts"])
+            advance("test-repair-review", gate=result)
+        elif stage == "test-repair-review":
+            result = state["gate"]
+            verdict = review("test-reviewer", state["testRepairReport"], result,
+                             base=state["testRepairBase"], head=head, review_mode="test-repair")
+            if verdict["decision"] == "approve":
+                approved_tests = {"commit": head, "findings": verdict["findings"][:1600],
+                                  "report": state["testRepairReport"][:1600]}
+                if result["exitCode"] == 0:
+                    advance("reviewer", testCommit=head, approvedTests=approved_tests)
+                else:
+                    advance("coder", testCommit=head, approvedTests=approved_tests,
+                            rejectedTestObjection=False, coderAttempts=0,
+                            feedback={"source": "verificationGate", **result})
+            elif verdict["decision"] == "changes":
+                repair_approved_tests(stage, verdict["findings"], result)
+            else:
+                escalate(stage, verdict["findings"], result)
         elif stage == "coder-gate":
             result = run_gate("coder", head, state["coderAttempts"])
             if result["exitCode"] == 0:
@@ -1012,19 +1095,17 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 repair_coder(result)
         elif stage == "reviewer":
             result = state["gate"]
-            verdict = review(stage, state["report"], result, base=state["testCommit"], head=head,
+            verdict = review(stage, state["report"], result,
+                             base=initial if "testRepairBase" in state else state["testCommit"], head=head,
                              approved_tests=state.get("approvedTests"))
             if verdict["decision"] == "approve":
                 advance("complete")
             elif verdict["decision"] == "escalate":
                 escalate(stage, verdict["findings"], result)
+            elif verdict["decision"] == "tests":
+                repair_approved_tests(stage, verdict["findings"], result)
             elif state["coderAttempts"] >= 3:
                 escalate(stage, "Implementation repair budget exhausted. " + verdict["findings"], result)
-            elif verdict["decision"] == "tests":
-                if state["testAttempts"] >= 3:
-                    escalate(stage, "Test repair budget exhausted. " + verdict["findings"], result)
-                workspace.git("reset", "--hard", state["testCommit"])
-                advance("test-engineer", head=state["testCommit"], feedback=verdict["findings"])
             else:
                 advance("coder", feedback=verdict["findings"])
         else:
@@ -1090,12 +1171,16 @@ def main():
     parser.add_argument("--stream-usage", action="store_true", help="request provider token counts in SSE streams")
     parser.add_argument("--thinking-level", choices=THINKING_LEVELS, default="low",
                         help="provider reasoning effort (default: %(default)s); provider omits the field")
-    parser.add_argument("--context-window", type=int, default=16384, help="effective provider context window in tokens")
+    parser.add_argument("--context-window", type=int, default=DEFAULT_CONTEXT_WINDOW, help="effective provider context window (default: %(default)s)")
     parser.add_argument("--response-reserve", type=int, default=DEFAULT_RESPONSE_RESERVE,
                         help="tokens reserved and allowed for each response (default: %(default)s)")
+    parser.add_argument("--reasoning-budget", type=int,
+                        help="llama.cpp thinking budget (default with --local: 8192; -1 omits the request field)")
     parser.add_argument("--model-call-budget", type=int,
                         help="maximum model calls per role invocation (default: 24 for writers, 16 otherwise)")
     args = parser.parse_args()
+    if args.reasoning_budget is not None and args.reasoning_budget < -1:
+        parser.error("--reasoning-budget must be at least -1")
     if args.model_call_budget is not None and args.model_call_budget < 1:
         parser.error("--model-call-budget must be positive")
     if args.response_reserve < 1 or args.context_window - args.response_reserve < 1024:
@@ -1128,11 +1213,15 @@ def main():
         args.out = Path(git_dir) / "axiomant-harness"
     args.out.mkdir(parents=True, exist_ok=True)
     timeout = args.model_timeout or (600 if args.local else 180)
+    reasoning_budget = args.reasoning_budget
+    if reasoning_budget is None and args.local:
+        reasoning_budget = DEFAULT_REASONING_BUDGET
     agent = Agent(args.model, args.out / "trace.jsonl", timeout=timeout,
                   stream=not args.no_stream, show_reasoning=not args.hide_reasoning, plain=args.plain,
                   stream_usage=args.stream_usage, thinking_level=args.thinking_level,
                   budget=ContextBudget(args.context_window, args.response_reserve),
-                  model_call_budget=args.model_call_budget)
+                  model_call_budget=args.model_call_budget,
+                  reasoning_budget=None if reasoning_budget == -1 else reasoning_budget)
     state_file = args.out / "state.json"
     state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
     if state:
@@ -1281,7 +1370,9 @@ def main():
             execute(json.loads(args.ticket.read_text(encoding="utf-8")))
             return
         print(f"Planner chat. Model socket timeout: {timeout}s. "
-              f"Response limit: {args.response_reserve} tokens. Thinking: {agent.thinking_level}. Trace: {agent.trace}", flush=True)
+              f"Context: {args.context_window:,} tokens. Response limit: {args.response_reserve:,} tokens. "
+              f"Thinking: {agent.thinking_level} ({agent.reasoning_budget if agent.reasoning_budget is not None else 'provider budget'}). "
+              f"Trace: {agent.trace}", flush=True)
         if project is None:
             print("Open project. Describe what you want to build. /approve proposes execution settings for confirmation.")
         else:
