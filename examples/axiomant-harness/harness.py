@@ -56,6 +56,7 @@ CHAT_HELP = [
         ("/drafts", "View all drafts as JSON"),
         ("/allow-path ID PATH", "Approve one additional implementation file for a ticket"),
         ("/approve ID", "Review execution settings and run an eligible draft"),
+        ("/restart ID", "Start an unfinished ticket again from the current base after confirmation"),
         ("/apply [ID]", "Bring the latest saved ticket files into the project working tree"),
     ]),
     ("Model and settings", [
@@ -2389,7 +2390,7 @@ def run_project(args, repository, parser):
                             pass
                     if resume is None:
                         raise ValueError(f"Saved checkpoint commit {checkpoint} is unavailable locally. "
-                                         "The checkpoint record and permissions were kept.")
+                                         f"Use /restart {key} to start again from the base.")
                 if resume is None and (recovering_verifier or scope_confirmed or saved["workflow"].get("approvedImplementationFiles")):
                     raise ValueError("The saved checkpoint does not match the ticket, base, workflow or execution settings.")
                 if resume is None:
@@ -2678,7 +2679,7 @@ def run_project(args, repository, parser):
                 continue
             if line.startswith("/"):
                 action, *arguments = line.split()
-                commands_with_id = {"/approve", "/show"}
+                commands_with_id = {"/approve", "/show", "/restart"}
                 commands_with_argument = commands_with_id | {"/thinking", "/apply", "/project", "/allow-path", "/model", "/role", "/settings", "/permissions"}
                 commands_without_arguments = {"/help", "/tickets", "/drafts", "/status", "/retry", "/quit"}
                 if action not in commands_with_argument | commands_without_arguments:
@@ -2795,6 +2796,28 @@ def run_project(args, repository, parser):
                         print(f"Ticket {key} is {ticket_status(ticket, approved)}. Use /show {key} for details.")
                     else:
                         try:
+                            if action == "/restart" and key in workflow_checkpoints:
+                                saved = workflow_checkpoints[key]
+                                try:
+                                    answer = input(
+                                        f"Start {key} again from {base[:12]} and discard saved progress? [y/N] "
+                                    )
+                                except EOFError:
+                                    continue
+                                if answer.strip().casefold() not in ("y", "yes"):
+                                    continue
+                                if saved["identity"]["ticket"] == ticket:
+                                    files = settings.setdefault("permissions", {}).setdefault("ticketFiles", {})
+                                    grants = saved["workflow"].get("approvedImplementationFiles", [])
+                                    if grants:
+                                        files[key] = list(dict.fromkeys([*files.get(key, []), *grants]))
+                                        save_settings()
+                                workflow_checkpoints.pop(key)
+                                execution_outcomes.pop(key, None)
+                                save_state()
+                                agent.event("operator", "workflow.restarted", {
+                                    "ticket": key, "discardedCheckpoint": saved["workflow"]["head"], "base": base,
+                                })
                             execute(ticket)
                         except KeyboardInterrupt:
                             record_outcome(ticket, "cancelled", "Execution interrupted")
