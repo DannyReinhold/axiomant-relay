@@ -10,6 +10,26 @@ def dump(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def redact_images(messages):
+    """Replace image data URLs while retaining the multimodal message shape."""
+    count = 0
+    redacted = []
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            redacted.append(message)
+            continue
+        parts = []
+        for part in content:
+            if part.get("type") == "image_url":
+                count += 1
+                parts.append({"type": "image_url", "image_url": {"url": "[image data omitted]"}})
+            else:
+                parts.append(part)
+        redacted.append({**message, "content": parts})
+    return redacted, count
+
+
 class ContextBudget:
     def __init__(self, window, reserve):
         self.window = window
@@ -23,9 +43,12 @@ class ContextBudget:
         return len(dump([messages, tools]).encode("utf-8"))
 
     def estimate(self, messages, tools=()):
-        return 64 + math.ceil(self.size(messages, tools) * self.tokens_per_byte)
+        text, image_count = redact_images(messages)
+        return 64 + math.ceil(self.size(text, tools) * self.tokens_per_byte) + 4096 * image_count
 
     def observe(self, messages, tools, usage):
+        if any(isinstance(message.get("content"), list) for message in messages):
+            return  # Vision usage would skew the estimate for subsequent text turns.
         if isinstance(usage, dict) and type(usage.get("prompt_tokens")) is int:
             self.tokens_per_byte = max(self.tokens_per_byte, usage["prompt_tokens"] / self.size(messages, tools))
 
