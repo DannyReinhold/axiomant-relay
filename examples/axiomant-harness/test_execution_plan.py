@@ -68,7 +68,7 @@ class ExecutionApprovalTest(unittest.TestCase):
                 self.assertEqual(json.loads(state.read_text())["executionPlans"][TICKET["id"]]["base"], base)
                 return resume["head"]
 
-            def plan(agent, workspace, base, project, history, drafts, memory, *, escalations, execution_status):
+            def plan(agent, workspace, base, project, history, drafts, memory, *, escalations, execution_status, ask_operator):
                 saved = json.loads(state.read_text())
                 if saved.get("failedTurn") is None:
                     drafts["NEW"] = {"id": "NEW", "owner": "pacman-game"}
@@ -268,6 +268,73 @@ class ExecutionApprovalTest(unittest.TestCase):
                 self.assertEqual(len(attempts), 1)
                 self.assertNotIn("approvedImplementationFiles",
                                  json.loads(state.read_text())["workflowCheckpoints"][key]["workflow"])
+                harness.main()
+            self.assertEqual(len(attempts), 2)
+            propose.assert_called_once()
+
+    def test_planner_decision_restores_menu_and_accepts_numbers_and_free_text(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = Path(temp_dir).resolve()
+            harness.current_repository(repo)
+            out = repo / ".git" / "axiomant-harness"
+            cmdline = ["harness.py", "--repository", str(repo), "--model", "fixture", "--plain"]
+            answers = []
+
+            def planner(agent, role, context, tools, **options):
+                self.assertEqual(options["stop_after"], "ask_operator")
+                message = context["conversation"][-1]["text"]
+                if message.startswith("Reply to the pending decision: "):
+                    answers.append(json.loads(message.split(": ", 1)[1]))
+                if len(answers) < 2:
+                    tools["ask_operator"][1](question="Which mode?", options_json='["Local play", "Computer opponent"]')
+                return ""
+
+            with patch.dict(os.environ, {"RELAY_MODEL_ENDPOINT": "http://127.0.0.1:1"}), patch(
+                "sys.argv", cmdline
+            ), patch.object(harness.Agent, "run", autospec=True, side_effect=planner), patch(
+                "builtins.input", side_effect=["Plan the game", "/quit", "What about both?", "2", "/quit"],
+            ), contextlib.redirect_stdout(io.StringIO()) as output:
+                harness.main()
+                self.assertIsNotNone(json.loads((out / "state.json").read_text())["planningDecision"])
+                harness.main()
+            self.assertEqual(answers[0]["answer"], "What about both?")
+            self.assertNotIn("selectedOption", answers[0])
+            self.assertEqual(answers[1]["selectedOption"], 2)
+            self.assertEqual(answers[1]["answer"], "Computer opponent")
+            self.assertIn("Free text", output.getvalue())
+
+    def test_recovery_decision_resumes_same_checkpoint_without_changing_permissions(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = Path(temp_dir).resolve()
+            harness.current_repository(repo)
+            out = repo / ".git" / "axiomant-harness"
+            out.mkdir()
+            key = TICKET["id"]
+            (out / "state.json").write_text(json.dumps({"drafts": {key: TICKET}}), encoding="utf-8")
+            cmdline = ["harness.py", "--repository", str(repo), "--model", "fixture", "--plain"]
+            menu = {"question": "Which approach?", "options": ["Retain the scope", "Change the specification"]}
+            attempts = []
+
+            def implement(agent, workspace, initial, project, ticket, *, resume, save_checkpoint):
+                attempts.append(resume)
+                if len(attempts) == 1:
+                    save_checkpoint({"stage": "operator-decision", "head": initial,
+                                     "operatorDecision": menu, "escalation": {"source": "reviewer", "findings": "Choose"}})
+                    raise harness.PlannerEscalation(menu["question"])
+                self.assertEqual(resume["stage"], "planner-recovery")
+                self.assertEqual(resume["head"], initial)
+                self.assertEqual(resume["operatorResponse"]["answer"], "Can we do both?")
+                self.assertEqual(project["owners"][ticket["owner"]]["implementation"], PLAN["implementation"])
+                self.assertNotIn("approvedImplementationFiles", resume)
+                return initial
+
+            with patch.dict(os.environ, {"RELAY_MODEL_ENDPOINT": "http://127.0.0.1:1"}), patch(
+                "sys.argv", cmdline
+            ), patch("harness.propose_execution", return_value=PLAN) as propose, patch(
+                "harness.implementation", side_effect=implement
+            ), patch("builtins.input", side_effect=[f"/approve {key}", "", "/quit", "Can we do both?", "/quit"],
+            ), contextlib.redirect_stdout(io.StringIO()):
+                harness.main()
                 harness.main()
             self.assertEqual(len(attempts), 2)
             propose.assert_called_once()
