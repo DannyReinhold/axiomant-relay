@@ -619,7 +619,24 @@ def read_tools(workspace, base):
     }
 
 
-def plan(agent, workspace, base, project, history, drafts, memory=None, *, escalations=None, execution_status=None):
+def operator_choice(question, options_json):
+    options = json.loads(options_json)
+    if not isinstance(question, str) or not question.strip() or len(question) > 1600:
+        raise ValueError("Provide a question of at most 1600 characters")
+    if (not isinstance(options, list) or not 1 <= len(options) <= 6 or
+            any(not isinstance(option, str) or not option.strip() or len(option) > 400 for option in options)):
+        raise ValueError("Provide one to six options with their consequences as a JSON array of strings")
+    return {"question": question.strip(), "options": [option.strip() for option in options]}
+
+
+def choice_response(choice, text):
+    for number, option in enumerate(choice["options"], 1):
+        if text.strip() == str(number):
+            return {**choice, "selectedOption": number, "answer": option}
+    return {**choice, "answer": text}
+
+
+def plan(agent, workspace, base, project, history, drafts, memory=None, *, escalations=None, execution_status=None, ask_operator=None):
     tools = {}
     unavailable = set()
     for name, worker in CONSULTATIONS.items():
@@ -669,6 +686,18 @@ def plan(agent, workspace, base, project, history, drafts, memory=None, *, escal
             lambda ticket_id: execution_status[ticket_id],
         )
 
+    if ask_operator is not None:
+        def ask(question, options_json):
+            ask_operator(operator_choice(question, options_json))
+            return "Operator decision requested"
+
+        tools["ask_operator"] = (tool("ask_operator", "Show an operator decision with numbered options and free text",
+                                      "question", "options_json"), ask)
+
+    def run_planner(role_context):
+        options = {"stop_after": "ask_operator"} if ask_operator is not None else {}
+        return agent.run("planner", role_context, tools, **options)
+
     def context(recent, summary):
         return {"project": project, "conversation": recent, "earlierConversationSummary": summary, "escalatedTickets": list(escalations or {}),
                 "drafts": {key: {**{field: ticket.get(field) for field in ("title", "owner", "dependsOn")},
@@ -677,7 +706,7 @@ def plan(agent, workspace, base, project, history, drafts, memory=None, *, escal
                            for key, ticket in drafts.items()}}
 
     if memory is None:
-        return agent.run("planner", context(history, ""), tools)
+        return run_planner(context(history, ""))
 
     definitions = [definition for definition, _ in tools.values()]
     budget = agent.budget
@@ -731,7 +760,7 @@ def plan(agent, workspace, base, project, history, drafts, memory=None, *, escal
             raise ModelError("Compaction failed and the current planner context exceeds the input budget. "
                              "Shorten the request or increase --context-window if supported by the server.") from error
         agent.terminal.status("planner", "Compaction failed. Continuing with the current context.", style="yellow")
-    return agent.run("planner", context(history[memory["through"]:], memory["summary"]), tools)
+    return run_planner(context(history[memory["through"]:], memory["summary"]))
 
 
 def propose_execution(agent, workspace, base, ticket, image, earlier, unavailable=None, *, workflow="classic"):
@@ -1142,16 +1171,29 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                             "approvedPaths": {"implementation": implementation_paths,
                                               "tests": owner.get("tests", [])},
                             "previousRecovery": state.get("plannerRecoveryDecision"),
+                            "operatorResponse": state.get("operatorResponse"),
                             "codeFindings": escalation.get("codeFindings"),
                             "verificationGate": gate_context(evidence, tools) if isinstance(evidence, dict) else evidence}
         tools["submit_recovery"] = (
             tool("submit_recovery", "Authorize one scoped retry for an available role, or ask the operator.",
                  "decision", "guidance"), submit,
         )
+        choice = {}
+
+        def ask(question, options_json):
+            choice.update(operator_choice(question, options_json))
+            return "Operator decision requested"
+
+        tools["ask_operator"] = (tool("ask_operator", "Pause for a decision with numbered options and free text",
+                                      "question", "options_json"), ask)
         try:
-            agent.run("planner-recovery", recovery_context, tools, stop_after="submit_recovery")
+            agent.run("planner-recovery", recovery_context, tools, stop_after=("submit_recovery", "ask_operator"))
         except ModelError as error:
             verdict.update(decision="operator", guidance=f"Planner could not decide: {error}")
+        if choice and not verdict:
+            advance("operator-decision", operatorDecision=choice, operatorResponse=None)
+            agent.event("planner-recovery", "workflow.operator_decision_requested", {**run_info, **choice})
+            raise PlannerEscalation(choice["question"])
         if not verdict:
             verdict.update(decision="operator", guidance="Planner supplied no recovery decision.")
         event = {**run_info, "commit": state["head"], **verdict}
@@ -1181,6 +1223,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             advance("planner-recovery", recoveryStage=legacy_stage)
         elif stage == "planner-recovery":
             recover()
+        elif stage == "operator-decision":
+            raise PlannerEscalation(state["operatorDecision"]["question"])
         elif stage == "bootstrap":
             commit, _, _ = write("bootstrap", head, implementation_paths, (), state["feedback"])
             advance("bootstrap-gate", head=commit)
@@ -1486,6 +1530,7 @@ def run_project(args, repository, parser):
     execution_plans = state.get("executionPlans", {})
     workflow_checkpoints = state.get("workflowCheckpoints", {})
     execution_outcomes = state.get("executionOutcomes", {})
+    planning_decision = state.get("planningDecision")
     applied_snapshot = state.get("appliedSnapshot")
 
     def pending_escalations():
@@ -1513,7 +1558,9 @@ def run_project(args, repository, parser):
                     next_stage = "planner-recovery"
                 detail.update(nextStage=next_stage, checkpoint=checkpoint["head"])
                 if status == "draft":
-                    detail["status"] = "resume available"
+                    detail["status"] = "awaiting operator" if next_stage == "operator-decision" else "resume available"
+                if next_stage == "operator-decision":
+                    detail["operatorDecision"] = checkpoint["operatorDecision"]
                 if checkpoint.get("feedback"):
                     feedback = checkpoint["feedback"]
                     detail["feedback"] = gate_context(feedback, {}) if isinstance(feedback, dict) else feedback
@@ -1540,6 +1587,7 @@ def run_project(args, repository, parser):
                                        "failedTurn": failed_turn, "executionPlans": execution_plans,
                                        "workflowCheckpoints": workflow_checkpoints,
                                        "executionOutcomes": execution_outcomes,
+                                       "planningDecision": planning_decision,
                                        "appliedSnapshot": applied_snapshot}, indent=2, ensure_ascii=False) + "\n",
                            encoding="utf-8")
         pending.replace(state_file)
@@ -1586,6 +1634,9 @@ def run_project(args, repository, parser):
 
         def execute(ticket, *, scope_confirmed=False):
             nonlocal base
+            detail = ticket_execution_status().get(ticket["id"], {})
+            if detail.get("nextStage") == "operator-decision":
+                raise PlannerEscalation(detail["operatorDecision"]["question"])
             if ticket["id"] in pending_escalations():
                 raise PlannerEscalation(pending_escalations()[ticket["id"]]["findings"])
             current_project = project
@@ -1664,7 +1715,9 @@ def run_project(args, repository, parser):
         def allow_path(key, filename):
             ticket = drafts.get(key)
             saved = workflow_checkpoints.get(key)
-            if not ticket or not saved or key not in pending_escalations() or ticket_status(ticket, approved) != "draft":
+            waiting = ticket_execution_status().get(key, {}).get("status") == "awaiting operator"
+            if (not ticket or not saved or (key not in pending_escalations() and not waiting)
+                    or ticket_status(ticket, approved) != "draft"):
                 raise ValueError("Choose a paused ticket in this project with a saved escalation.")
             identity = saved["identity"]
             if identity["repository"] != str(repository) or identity["base"] != base:
@@ -1791,7 +1844,28 @@ def run_project(args, repository, parser):
         mode = "Enter sends. Shift+Enter (if supported) or Ctrl+J adds a line." if chat.editor else "Enter sends; /compose opens multiline input."
         print(f"{mode} /help lists local commands.", flush=True)
         print("Ctrl+C cancels the current operation. /quit exits. Session state is saved in state.json.")
+        def pending_choice():
+            for key, detail in reversed(list(ticket_execution_status().items())):
+                if detail["status"] == "awaiting operator":
+                    return key, detail["operatorDecision"]
+            return None, planning_decision
+
+        def request_planning_choice(choice):
+            nonlocal planning_decision
+            planning_decision = choice
+            save_state()
+            agent.event("planner", "planning.operator_decision_requested", choice)
+
+        displayed_choice = None
         while True:
+            choice_key, choice = pending_choice()
+            active_choice = (choice_key, choice)
+            if choice and active_choice != displayed_choice:
+                rows = [(str(i), label) for i, label in enumerate(choice["options"], 1)]
+                rows.append(("Free text", "Reply with your own answer or ask a question."))
+                agent.terminal.sections(f"Decision · {choice_key or 'Planning'}",
+                                        [(clean(choice["question"]), rows)], accent="yellow")
+            displayed_choice = active_choice
             try:
                 line = chat.read()
             except EOFError:
@@ -1887,6 +1961,7 @@ def run_project(args, repository, parser):
                                        ("Base commit", base)]),
                         ("Tickets", [("Ready drafts", states.count("draft")), ("Blocked", states.count("blocked")),
                                      ("Resumable", states.count("resume available")),
+                                     ("Awaiting operator", states.count("awaiting operator")),
                                      ("Retry without checkpoint", states.count("retry available")),
                                      ("Implemented", len(approved)), ("Planner escalations", len(escalations)),
                                      ("Retry pending", "Yes" if failed_turn else "No")]),
@@ -1929,9 +2004,12 @@ def run_project(args, repository, parser):
                             )
                         except PlannerEscalation as error:
                             workspace.git("reset", "--hard", base)
-                            agent.terminal.result(f"Ticket {key}", "ESCALATED TO PLANNER",
-                                                  f"{error}\n\nIf a required file needs write access, use /allow-path {key} PATH. "
-                                                  "For changes to requirements, ask the Planner.",
+                            waiting = ticket_execution_status().get(key, {}).get("status") == "awaiting operator"
+                            agent.terminal.result(f"Ticket {key}", "AWAITING OPERATOR" if waiting else "ESCALATED TO PLANNER",
+                                                  str(error) if waiting else (
+                                                      f"{error}\n\nIf a required file needs write access, use /allow-path {key} PATH. "
+                                                      "For changes to requirements, ask the Planner."
+                                                  ),
                                                   accent="red", markdown=True)
                         except (KeyError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
                             record_outcome(ticket, "failed", str(error))
@@ -1945,10 +2023,36 @@ def run_project(args, repository, parser):
                         continue
                 if action != "/retry":
                     continue
+            if choice:
+                response = choice_response(choice, line)
+                agent.event("operator", "operator.decision_answered", {"ticket": choice_key, **response})
+                if choice_key:
+                    ticket = drafts[choice_key]
+                    progress = workflow_checkpoints[choice_key]["workflow"]
+                    progress.update(stage="planner-recovery", operatorResponse=response)
+                    save_state()
+                    displayed_choice = None
+                    try:
+                        execute(ticket, scope_confirmed=True)
+                    except (KeyboardInterrupt, EOFError):
+                        record_outcome(ticket, "cancelled", "Recovery interrupted")
+                        workspace.git("reset", "--hard", base)
+                    except PlannerEscalation as error:
+                        workspace.git("reset", "--hard", base)
+                        agent.terminal.result(f"Ticket {choice_key}", "OPERATOR DECISION", str(error),
+                                              accent="yellow", markdown=True)
+                    except (KeyError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+                        record_outcome(ticket, "failed", str(error))
+                        workspace.git("reset", "--hard", base)
+                        agent.terminal.result(f"Ticket {choice_key}", "FAILED", str(error), accent="red")
+                    continue
+                planning_decision = None
+                line = "Reply to the pending decision: " + dump(response)
             operator = {"role": "operator", "text": line}
             try:
                 answer = plan(agent, workspace, base, project, [*history, operator], drafts, memory,
-                              escalations=pending_escalations(), execution_status=ticket_execution_status())
+                              escalations=pending_escalations(), execution_status=ticket_execution_status(),
+                              ask_operator=request_planning_choice)
             except KeyboardInterrupt:
                 failed_turn = line
                 save_state()
