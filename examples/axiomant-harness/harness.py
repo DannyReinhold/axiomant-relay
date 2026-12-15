@@ -21,7 +21,7 @@ import uuid
 
 from chat_input import ChatInput
 from model_stream import ModelError, ModelOutputLimit, Progress, RepeatedModelOutput, check_finish_reason, read_stream
-from context_budget import ContextBudget, compact_history, dump
+from context_budget import ContextBudget, compact_history, dump, redact_images
 from execution_plan import IMAGE_REFERENCE, confirm_execution, execution_project, validate_write_path, validated_execution_plan
 from terminal import Terminal, clean
 
@@ -71,6 +71,8 @@ CHAT_HELP = [
     ]),
     ("Session", [
         ("/status", "View session and execution settings"),
+        ("/paste", "Attach a clipboard screenshot to the next planner message"),
+        ("/clear-image", "Remove the pending screenshot"),
         ("/retry", "Retry the last failed planning request"),
         ("/help", "Show these commands"),
         ("/quit", "Exit and keep the session"),
@@ -602,7 +604,9 @@ class Agent:
             if self.stream_usage:
                 body["stream_options"] = {"include_usage": True}
             headers["Accept"] = "text/event-stream, application/json"
-        self.event(role, "model.requested", {**body, "callId": call_id, "modelProfile": profile_name or "startup"})
+        trace_messages, _ = redact_images(body["messages"])
+        self.event(role, "model.requested", {**body, "messages": trace_messages,
+                                           "callId": call_id, "modelProfile": profile_name or "startup"})
         request = Request(endpoint, json.dumps(body).encode(), headers)
         started = time.monotonic()
 
@@ -688,7 +692,13 @@ class Agent:
     @staticmethod
     def messages(role, context):
         prompt = PROMPTS["planning"].get(role) or PROMPTS["implementation"][role]
-        return [{"role": "system", "content": prompt}, {"role": "user", "content": dump(context)}]
+        if isinstance(context, dict) and context.get("clipboardImage"):
+            fields = {key: value for key, value in context.items() if key != "clipboardImage"}
+            content = [{"type": "text", "text": dump(fields)},
+                       {"type": "image_url", "image_url": {"url": context["clipboardImage"]}}]
+        else:
+            content = dump(context)
+        return [{"role": "system", "content": prompt}, {"role": "user", "content": content}]
 
     def run(self, role, context, tools, *, stop_after=None, on_call_limit=None):
         messages = self.messages(role, context)
@@ -918,7 +928,7 @@ def choice_response(choice, text):
     return {**choice, "answer": text}
 
 
-def plan(agent, workspace, base, project, history, drafts, memory=None, *, escalations=None, execution_status=None, ask_operator=None):
+def plan(agent, workspace, base, project, history, drafts, memory=None, *, escalations=None, execution_status=None, ask_operator=None, clipboard_image=None):
     tools = {}
     unavailable = set()
     for name, worker in CONSULTATIONS.items():
@@ -981,7 +991,8 @@ def plan(agent, workspace, base, project, history, drafts, memory=None, *, escal
         return agent.run("planner", role_context, tools, **options)
 
     def context(recent, summary):
-        return {"project": project, "conversation": recent, "earlierConversationSummary": summary, "escalatedTickets": list(escalations or {}),
+        return {**({"clipboardImage": clipboard_image} if clipboard_image else {}),
+                "project": project, "conversation": recent, "earlierConversationSummary": summary, "escalatedTickets": list(escalations or {}),
                 "drafts": {key: {**{field: ticket.get(field) for field in ("title", "owner", "dependsOn")},
                                   **{field: execution_status[key][field] for field in ("status", "nextStage", "lastOutcome")
                                      if execution_status and field in execution_status.get(key, {})}}
@@ -2609,6 +2620,16 @@ def run_project(args, repository, parser):
                 print("Input cancelled.")
                 continue
             if not line:
+                if not chat.image:
+                    continue
+                line = "Please inspect the attached screenshot."
+            if line == "/paste":
+                chat.paste_image()
+                print(chat.image_status, flush=True)
+                continue
+            if line == "/clear-image":
+                chat.clear_image()
+                print("Screenshot cleared.", flush=True)
                 continue
             if line.startswith("/"):
                 action, *arguments = line.split()
@@ -2821,7 +2842,8 @@ def run_project(args, repository, parser):
             try:
                 answer = plan(agent, workspace, base, project, [*history, operator], drafts, memory,
                               escalations=pending_escalations(), execution_status=ticket_execution_status(),
-                              ask_operator=request_planning_choice)
+                              ask_operator=request_planning_choice,
+                              **({"clipboard_image": chat.image} if chat.image else {}))
             except KeyboardInterrupt:
                 failed_turn = line
                 save_state()
@@ -2837,6 +2859,9 @@ def run_project(args, repository, parser):
                 print(f"Planning interrupted: {error}. {draft_status} Use /retry or enter a new request.",
                       flush=True)
                 continue
+            if chat.image:
+                operator["text"] += "\n[Clipboard screenshot attached to this request.]"
+                chat.clear_image()
             history.extend((operator, {"role": "planner", "text": answer}))
             failed_turn = None
             save_state()
