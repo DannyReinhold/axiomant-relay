@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 import uuid
 
@@ -44,6 +45,9 @@ CONSULTATIONS = {"consult_ux": "ux", "consult_security": "security", "inspect_co
 
 
 CHAT_HELP = [
+    ("Projects", [
+        ("/project [PATH]", "Show or switch the active project directory"),
+    ]),
     ("Tickets", [
         ("/tickets", "List titles, owners and dependencies"),
         ("/show ID", "View the complete ticket"),
@@ -52,10 +56,16 @@ CHAT_HELP = [
         ("/approve ID", "Review execution settings and run an eligible draft"),
         ("/apply [ID]", "Bring the latest saved ticket files into the project working tree"),
     ]),
+    ("Model and settings", [
+        ("/model", "List saved model profiles and the active default"),
+        ("/model add NAME MODEL ENDPOINT [KEY_ENV]", "Save an OpenAI-compatible provider and model"),
+        ("/model use NAME|startup", "Select the default model for this project"),
+        ("/role [ROLE NAME|default]", "Inspect or change the model assigned to a role"),
+        ("/settings [set KEY VALUE]", "Inspect or save project defaults"),
+        ("/thinking LEVEL", "Set thinking effort for this session"),
+    ]),
     ("Session", [
-        ("/project [PATH]", "Show or switch the active project directory"),
         ("/status", "View session and execution settings"),
-        ("/thinking LEVEL", "Set effort: none, low, medium, high or provider"),
         ("/retry", "Retry the last failed planning request"),
         ("/help", "Show these commands"),
         ("/quit", "Exit and keep the session"),
@@ -282,8 +292,11 @@ class Agent:
     def __init__(self, model, trace, *, timeout=180, stream=True, show_reasoning=True, plain=False, stream_usage=False, budget=None, thinking_level="low", model_call_budget=None, reasoning_budget=None):
         self.model = model
         self.trace = trace
-        self.endpoint = os.environ["RELAY_MODEL_ENDPOINT"]
+        self.endpoint = os.getenv("RELAY_MODEL_ENDPOINT")
         self.key = os.getenv("RELAY_MODEL_KEY")
+        self.model_profiles = {}
+        self.default_profile = None
+        self.role_profiles = {}
         self.timeout = timeout
         self.stream = stream
         self.stream_usage = stream_usage
@@ -299,29 +312,46 @@ class Agent:
             print(json.dumps({"time": datetime.now(timezone.utc).isoformat(),
                               "role": role, "kind": kind, "value": value}, ensure_ascii=False), file=log)
 
+    def model_profile(self, role):
+        if role == "planner-compaction" and role not in self.role_profiles:
+            role = "planner"
+        return self.role_profiles.get(role, self.default_profile)
+
     def request(self, role, turn, body):
         label = f"{role} #{turn}"
+        profile_name = self.model_profile(role)
+        profile = self.model_profiles[profile_name] if profile_name else None
+        model, endpoint, key = self.model, self.endpoint, self.key
+        if profile:
+            model, endpoint = profile["model"], profile["endpoint"]
+            key_env = profile.get("keyEnv")
+            key = os.getenv(key_env) if key_env else None
+            if key_env and not key:
+                raise ModelError(f"Set {key_env} before using model profile {profile_name}.")
+        if not model or not endpoint:
+            raise ModelError("Configure /model add and /model use, or start with --model and RELAY_MODEL_ENDPOINT.")
+        body["model"] = model
         estimate = self.budget.estimate(body["messages"], body.get("tools", []))
         if estimate + body.get("max_tokens", self.budget.reserve) > self.budget.window:
             raise ModelError(f"{label} needs about {estimate} input tokens. Shorten the request or raise --context-window.")
         body.setdefault("max_tokens", self.budget.reserve)
         if self.thinking_level != "provider":
             body.setdefault("reasoning_effort", self.thinking_level)
-        if self.reasoning_budget is not None:
+        if self.reasoning_budget is not None and (not profile or urlsplit(endpoint).hostname in ("localhost", "127.0.0.1", "::1")):
             effort = body.get("reasoning_effort")
             reasoning_tokens = 0 if effort == "none" else min(self.reasoning_budget, body["max_tokens"])
             body.setdefault("thinking_budget_tokens", reasoning_tokens)
         call_id = uuid.uuid4().hex
         headers = {"Content-Type": "application/json"}
-        if self.key:
-            headers["Authorization"] = f"Bearer {self.key}"
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
         if self.stream:
             body["stream"] = True
             if self.stream_usage:
                 body["stream_options"] = {"include_usage": True}
             headers["Accept"] = "text/event-stream, application/json"
-        self.event(role, "model.requested", {**body, "callId": call_id})
-        request = Request(self.endpoint, json.dumps(body).encode(), headers)
+        self.event(role, "model.requested", {**body, "callId": call_id, "modelProfile": profile_name or "startup"})
+        request = Request(endpoint, json.dumps(body).encode(), headers)
         started = time.monotonic()
 
         def trace_phase(kind, **details):
@@ -1425,7 +1455,7 @@ def main():
     parser.add_argument("--repository", type=Path, help="target Git repository (default: current directory)")
     parser.add_argument("--base", help="pinned Git commit (default: repository HEAD for a new session)")
     parser.add_argument("--project", type=Path, help="optional project brief and execution configuration")
-    parser.add_argument("--model", required=True)
+    parser.add_argument("--model", help="startup model for roles without a saved profile")
     parser.add_argument("--image", help="trusted image containing the configured verification tools")
     parser.add_argument("--out", type=Path, help="session directory (default: axiomant-harness in the Git directory)")
     parser.add_argument("--ticket", type=Path, help="run one already approved ticket without chat")
@@ -1501,6 +1531,12 @@ def run_project(args, repository, parser):
             parser.error("Cannot find the Git directory for the selected repository")
         args.out = Path(git_dir) / "axiomant-harness"
     args.out.mkdir(parents=True, exist_ok=True)
+    settings_file = args.out / "settings.json"
+    settings = json.loads(settings_file.read_text(encoding="utf-8")) if settings_file.exists() else {}
+    defaults = settings.setdefault("defaults", {})
+    profiles = settings.setdefault("profiles", {})
+    role_profiles = settings.setdefault("roles", {})
+    roles = {*PROMPTS["planning"], *PROMPTS["implementation"], "planner-compaction"}
     timeout = args.model_timeout or (600 if args.local else 180)
     reasoning_budget = args.reasoning_budget
     if reasoning_budget is None and args.local:
@@ -1511,6 +1547,93 @@ def run_project(args, repository, parser):
                   budget=ContextBudget(args.context_window, args.response_reserve),
                   model_call_budget=args.model_call_budget,
                   reasoning_budget=None if reasoning_budget == -1 else reasoning_budget)
+    agent.model_profiles = profiles
+    agent.default_profile = settings.get("defaultProfile")
+    agent.role_profiles = role_profiles
+
+    def apply_defaults(values):
+        window = values.get("context-window", args.context_window)
+        reserve = values.get("response-reserve", args.response_reserve)
+        if reserve < 1 or window - reserve < 1024:
+            raise ValueError("The context window must leave at least 1024 input tokens after the response reserve.")
+        agent.timeout = values.get("timeout", timeout)
+        agent.thinking_level = values.get("thinking", args.thinking_level)
+        agent.budget = ContextBudget(window, reserve)
+        reasoning = values.get("reasoning-budget", reasoning_budget)
+        agent.reasoning_budget = None if reasoning == -1 else reasoning
+
+    apply_defaults(defaults)
+
+    def save_settings():
+        pending = settings_file.with_suffix(".tmp")
+        pending.write_text(json.dumps(settings, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        pending.replace(settings_file)
+
+    def model_settings(command_name, arguments):
+        if command_name == "/model":
+            if not arguments:
+                rows = [("Default", agent.default_profile or "startup"),
+                        ("Startup model", agent.model or "Not configured")]
+                rows.extend((name, f"{value['model']} · {value['endpoint']}" +
+                             (f" · key from {value['keyEnv']}" if value.get("keyEnv") else ""))
+                            for name, value in profiles.items())
+                agent.terminal.sections("Models", [("Profiles", rows)])
+                return
+            if len(arguments) in (4, 5) and arguments[0] == "add":
+                name, model, endpoint, *credentials = arguments[1:]
+                if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name) or name in {"startup", "default"}:
+                    raise ValueError("Use a profile name with letters, numbers, dots, hyphens or underscores.")
+                url = urlsplit(endpoint)
+                if (url.scheme not in ("http", "https") or not url.hostname or url.username
+                        or url.password or url.query or url.fragment):
+                    raise ValueError("Use a complete HTTP(S) Chat Completions URL without credentials or URL parameters.")
+                profile = {"model": model, "endpoint": endpoint}
+                if credentials:
+                    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", credentials[0]):
+                        raise ValueError("Provide the API key environment-variable name, not the key itself.")
+                    profile["keyEnv"] = credentials[0]
+                profiles[name] = profile
+            elif len(arguments) == 2 and arguments[0] == "use" and arguments[1] in {*profiles, "startup"}:
+                agent.default_profile = None if arguments[1] == "startup" else arguments[1]
+                settings["defaultProfile"] = agent.default_profile
+            else:
+                raise ValueError("Use /model add NAME MODEL ENDPOINT [KEY_ENV] or /model use NAME|startup.")
+        elif command_name == "/role":
+            if not arguments:
+                rows = [(role, agent.model_profile(role) or "startup") for role in sorted(roles)]
+                agent.terminal.sections("Role models", [("Effective profile", rows)])
+                return
+            if len(arguments) != 2 or arguments[0] not in roles or arguments[1] not in {*profiles, "default"}:
+                raise ValueError("Use /role ROLE NAME|default. Run /role and /model to see available names.")
+            role, name = arguments
+            if name == "default":
+                role_profiles.pop(role, None)
+            else:
+                role_profiles[role] = name
+        else:
+            if not arguments:
+                agent.terminal.sections("Project settings", [("Effective defaults", [
+                    ("thinking", agent.thinking_level), ("context-window", agent.budget.window),
+                    ("response-reserve", agent.budget.reserve), ("timeout", agent.timeout),
+                    ("reasoning-budget", agent.reasoning_budget if agent.reasoning_budget is not None else -1),
+                ]), ("Storage", [("Settings", settings_file)])])
+                return
+            if len(arguments) != 3 or arguments[0] != "set":
+                raise ValueError("Use /settings set KEY VALUE. Run /settings to see available keys.")
+            key, value = arguments[1:]
+            if key == "thinking" and value in THINKING_LEVELS:
+                setting = value
+            elif key in ("context-window", "response-reserve", "timeout", "reasoning-budget"):
+                setting = int(value)
+                if setting < (-1 if key == "reasoning-budget" else 1):
+                    raise ValueError("Provide a positive number, or -1 to omit the reasoning budget.")
+            else:
+                raise ValueError("Unknown setting or thinking level. Run /settings for available keys.")
+            apply_defaults({**defaults, key: setting})
+            defaults[key] = setting
+        save_settings()
+        agent.terminal.status("Settings", "Saved for this project.", style="green")
+
     state_file = args.out / "state.json"
     state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
     if state:
@@ -1831,8 +1954,8 @@ def run_project(args, repository, parser):
                 record_outcome(ticket, "failed", str(error))
                 raise
             return
-        print(f"Planner chat. Model socket timeout: {timeout}s. "
-              f"Context: {args.context_window:,} tokens. Response limit: {args.response_reserve:,} tokens. "
+        print(f"Planner chat. Model socket timeout: {agent.timeout}s. "
+              f"Context: {agent.budget.window:,} tokens. Response limit: {agent.budget.reserve:,} tokens. "
               f"Thinking: {agent.thinking_level} ({agent.reasoning_budget if agent.reasoning_budget is not None else 'provider budget'}). "
               f"Trace: {agent.trace}", flush=True)
         agent.terminal.status("Project directory", str(repository))
@@ -1857,6 +1980,12 @@ def run_project(args, repository, parser):
             agent.event("planner", "planning.operator_decision_requested", choice)
 
         displayed_choice = None
+        suggestions = (
+            "What would you like to build or change in this project?",
+            "What should work differently when we're done? Describe the outcome in your own words.",
+            "Pick a feature, a bug or an idea. Tell the Planner what success would look like.",
+        )
+        empty_prompt = 0
         while True:
             choice_key, choice = pending_choice()
             active_choice = (choice_key, choice)
@@ -1866,6 +1995,25 @@ def run_project(args, repository, parser):
                 agent.terminal.sections(f"Decision · {choice_key or 'Planning'}",
                                         [(clean(choice["question"]), rows)], accent="yellow")
             displayed_choice = active_choice
+            if choice:
+                hints = "Choose a number or reply in your own words · /show ID · /help"
+            elif not drafts:
+                agent.terminal.status("Get started", suggestions[empty_prompt % len(suggestions)])
+                empty_prompt += 1
+                hints = "/project PATH · /model · /settings · /help"
+            else:
+                states = ticket_execution_status()
+                ready = next((key for key, entry in states.items()
+                              if entry["status"] in ("draft", "resume available", "retry available")), None)
+                finished = next((key for key, entry in reversed(list(states.items()))
+                                 if entry["status"] == "implemented"), None)
+                commands = ["/tickets", "/show ID"]
+                if ready:
+                    commands.append(f"/approve {ready}")
+                if finished:
+                    commands.append(f"/apply {finished}")
+                hints = " · ".join([*commands, "/help"])
+            agent.terminal.status("Commands", hints)
             try:
                 line = chat.read()
             except EOFError:
@@ -1878,7 +2026,7 @@ def run_project(args, repository, parser):
             if line.startswith("/"):
                 action, *arguments = line.split()
                 commands_with_id = {"/approve", "/show"}
-                commands_with_argument = commands_with_id | {"/thinking", "/apply", "/project", "/allow-path"}
+                commands_with_argument = commands_with_id | {"/thinking", "/apply", "/project", "/allow-path", "/model", "/role", "/settings"}
                 commands_without_arguments = {"/help", "/tickets", "/drafts", "/status", "/retry", "/quit"}
                 if action not in commands_with_argument | commands_without_arguments:
                     agent.terminal.status("Unknown command", "Use /help to see available commands.", style="yellow")
@@ -1888,6 +2036,12 @@ def run_project(args, repository, parser):
                     continue
                 if action in commands_without_arguments and arguments:
                     print(f"Usage: {action}")
+                    continue
+                if action in ("/model", "/role", "/settings"):
+                    try:
+                        model_settings(action, arguments)
+                    except (ValueError, OSError) as error:
+                        agent.terminal.result("Settings", "FAILED", str(error), accent="red")
                     continue
                 if action == "/thinking":
                     if len(arguments) != 1 or arguments[0] not in THINKING_LEVELS:
@@ -1965,10 +2119,11 @@ def run_project(args, repository, parser):
                                      ("Retry without checkpoint", states.count("retry available")),
                                      ("Implemented", len(approved)), ("Planner escalations", len(escalations)),
                                      ("Retry pending", "Yes" if failed_turn else "No")]),
-                        ("Model", [("Name", args.model), ("Thinking", agent.thinking_level),
-                                   ("Context window", f"{args.context_window:,} tokens"),
-                                   ("Response reserve", f"{args.response_reserve:,} tokens"),
-                                   ("Socket timeout", f"{timeout}s")]),
+                        ("Model", [("Default profile", agent.default_profile or "startup"),
+                                   ("Startup model", agent.model or "Not configured"), ("Thinking", agent.thinking_level),
+                                   ("Context window", f"{agent.budget.window:,} tokens"),
+                                   ("Response reserve", f"{agent.budget.reserve:,} tokens"),
+                                   ("Socket timeout", f"{agent.timeout}s")]),
                         ("Files", [("Session", state_file), ("Trace", agent.trace)]),
                     ])
                 elif action in commands_with_id:
