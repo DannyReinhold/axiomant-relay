@@ -223,3 +223,51 @@ class ExecutionApprovalTest(unittest.TestCase):
             self.assertEqual(output.getvalue().count("Ticket not found"), 2)
             self.assertIn("First project ticket", output.getvalue())
             self.assertIn("Second project ticket", output.getvalue())
+
+    def test_operator_can_approve_one_extra_file_and_resume_the_paused_checkpoint(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = Path(temp_dir) / "repo"
+            repo.mkdir()
+            base = harness.default_base(harness.current_repository(repo))
+            out = Path(temp_dir) / "session"
+            out.mkdir()
+            state = out / "state.json"
+            key = TICKET["id"]
+            filename = ".github/workflows/ci.yml"
+            state.write_text(json.dumps({"drafts": {key: TICKET}}), encoding="utf-8")
+            cmdline = ["harness.py", "--repository", str(repo), "--model", "fixture", "--out", str(out), "--plain"]
+            attempts = []
+
+            def implement(agent, workspace, initial, project, ticket, *, resume, save_checkpoint):
+                attempts.append(resume)
+                if len(attempts) == 1:
+                    (workspace.path / "index.html").write_text("scaffold", encoding="utf-8")
+                    workspace.git("add", "index.html")
+                    workspace.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Scaffold")
+                    head = workspace.git("rev-parse", "HEAD").strip()
+                    save_checkpoint({"stage": "planner-escalation", "head": head, "plannerRecoveryUsed": True,
+                                     "escalation": {"source": "reviewer", "findings": "CI file denied"}})
+                    raise harness.PlannerEscalation("CI file denied")
+                self.assertEqual(resume["stage"], "coder")
+                self.assertEqual(resume["approvedImplementationFiles"], [filename])
+                self.assertEqual(workspace.git("show", resume["head"] + ":index.html"), "scaffold")
+                grant = harness.ExactWritePath(filename)
+                self.assertTrue(harness.matches(filename, [grant]))
+                self.assertFalse(harness.matches(filename + "/other", [grant]))
+                return resume["head"]
+
+            with patch.dict(os.environ, {"RELAY_MODEL_ENDPOINT": "http://127.0.0.1:1"}), patch(
+                "sys.argv", cmdline
+            ), patch("harness.propose_execution", return_value=PLAN) as propose, patch(
+                "harness.implementation", side_effect=implement
+            ), patch("builtins.input", side_effect=[
+                f"/approve {key}", "", f"/allow-path {key} {filename}", "", "/quit",
+                f"/allow-path {key} {filename}", "yes", "/quit",
+            ]), contextlib.redirect_stdout(io.StringIO()):
+                harness.main()
+                self.assertEqual(len(attempts), 1)
+                self.assertNotIn("approvedImplementationFiles",
+                                 json.loads(state.read_text())["workflowCheckpoints"][key]["workflow"])
+                harness.main()
+            self.assertEqual(len(attempts), 2)
+            propose.assert_called_once()
