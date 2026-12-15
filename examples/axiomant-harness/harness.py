@@ -1624,6 +1624,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                                              "-m", f"{ticket['id']}: unfinished Coder work").strip()
                     state["head"] = snapshot
                 escalate("progress-reviewer", str(error))
+                continue
             workspace.gate(state["testCommit"], implementation_paths, all_tests)
             if objection:
                 evidence = {"coder": objection, "verificationGate": state["feedback"], "gateCommit": head}
