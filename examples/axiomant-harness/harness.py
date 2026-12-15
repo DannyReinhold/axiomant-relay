@@ -575,13 +575,17 @@ class Agent:
             role = "planner"
         return self.role_profiles.get(role, self.default_profile)
 
+    def model_for(self, role):
+        profile_name = self.model_profile(role)
+        return self.model_profiles[profile_name]["model"] if profile_name else self.model
+
     def request(self, role, turn, body):
         label = f"{role} #{turn}"
         profile_name = self.model_profile(role)
         profile = self.model_profiles[profile_name] if profile_name else None
-        model, endpoint, key = self.model, self.endpoint, self.key
+        model, endpoint, key = self.model_for(role), self.endpoint, self.key
         if profile:
-            model, endpoint = profile["model"], profile["endpoint"]
+            endpoint = profile["endpoint"]
             key_env = profile.get("keyEnv")
             key = os.getenv(key_env) if key_env else None
             if key_env and not key:
@@ -619,7 +623,8 @@ class Agent:
 
         progress = Progress(label, 10, self.show_reasoning,
                             lambda elapsed: trace_phase("model.first_output", elapsedSeconds=elapsed),
-                            self.terminal, prompt_estimate=estimate, input_limit=self.budget.input_limit)
+                            self.terminal, prompt_estimate=estimate, input_limit=self.budget.input_limit,
+                            model=model)
         try:
             with progress, urlopen(request, timeout=self.timeout) as response:
                 elapsed = round(time.monotonic() - started, 3)
@@ -2572,7 +2577,7 @@ def run_project(args, repository, parser):
             print("Open project. Describe what you want to build. /approve proposes execution settings for confirmation.")
         else:
             print(f"Project: {args.project}. Allowed owners: {', '.join(project['owners'])}")
-        chat = ChatInput()
+        chat = ChatInput(model_name=lambda: agent.model_for("planner") or "not configured")
         mode = "Enter sends. Shift+Enter (if supported) or Ctrl+J adds a line." if chat.editor else "Enter sends; /compose opens multiline input."
         print(f"{mode} /help lists local commands.", flush=True)
         print("Ctrl+C cancels the current operation. /quit exits. Session state is saved in state.json.")
