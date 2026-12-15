@@ -54,6 +54,35 @@ class VerificationTest(unittest.TestCase):
             with self.assertRaisesRegex(VerificationEnvironmentError, "Offline verification dependencies"):
                 self.workspace.verify()
 
+    def test_vitest_permission_error_retries_the_same_tests_through_node(self):
+        workspace = Workspace(Path("workspace"), "node:20",
+                              ["npx", "--no-install", "vitest", "run", "tests/engine.test.ts"])
+        denied = subprocess.CompletedProcess([], 126, stdout="", stderr="sh: 1: vitest: Permission denied\n")
+        red = subprocess.CompletedProcess([], 1, stdout="assertion failed", stderr="")
+        with patch.object(workspace, "provision_npm", return_value="sha256:prepared"), patch(
+            "harness.subprocess.run", side_effect=[denied, red]
+        ) as run:
+            result = workspace.verify()
+        self.assertEqual(result["exitCode"], 1)
+        self.assertIn("assertion failed", result["log"])
+        first, retry = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(first[-5:], workspace.verification)
+        self.assertEqual(retry[-4:], ["node", "./node_modules/vitest/vitest.mjs", "run", "tests/engine.test.ts"])
+        for args in (first, retry):
+            self.assertEqual(args[args.index("--network") + 1], "none")
+            self.assertIn("sha256:prepared", args)
+            self.assertIn("rm -rf ./node_modules", args[args.index("-ec") + 1])
+
+    def test_unrelated_permission_error_does_not_change_the_approved_command(self):
+        workspace = Workspace(Path("workspace"), "node:20", ["npx", "vitest", "run"])
+        denied = subprocess.CompletedProcess([], 126, stdout="", stderr="sh: 1: unrelated: Permission denied\n")
+        with patch.object(workspace, "provision_npm", return_value=None), patch(
+            "harness.subprocess.run", return_value=denied
+        ) as run:
+            with self.assertRaisesRegex(VerificationEnvironmentError, "unrelated: Permission denied"):
+                workspace.verify()
+        run.assert_called_once()
+
     def test_npm_manifest_is_prepared_separately_and_tests_run_offline(self):
         for locked in (False, True):
             with self.subTest(locked=locked), tempfile.TemporaryDirectory() as directory:
