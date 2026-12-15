@@ -20,7 +20,7 @@ import uuid
 from chat_input import ChatInput
 from model_stream import ModelError, ModelOutputLimit, Progress, RepeatedModelOutput, check_finish_reason, read_stream
 from context_budget import ContextBudget, compact_history, dump
-from execution_plan import confirm_execution, execution_project, validate_write_path, validated_execution_plan
+from execution_plan import IMAGE_REFERENCE, confirm_execution, execution_project, validate_write_path, validated_execution_plan
 from terminal import Terminal, clean
 
 
@@ -117,6 +117,20 @@ class CoderProgressEscalation(ModelError):
     """The Coder ran out of calls and should stop for planner review."""
 
 
+def npm_verifier(arguments):
+    return PurePosixPath(arguments[0]).name in ("npm", "npx")
+
+
+def npm_cache_directory():
+    configured = os.environ.get("npm_config_cache") or os.environ.get("NPM_CONFIG_CACHE")
+    app_data = os.environ.get("LOCALAPPDATA")
+    root = Path(configured).expanduser() if configured else (
+        Path(app_data) / "npm-cache" if os.name == "nt" and app_data else Path.home() / ".npm"
+    )
+    cache = root / "_cacache"
+    return cache.resolve() if cache.is_dir() else None
+
+
 class Workspace:
     def __init__(self, path, image, verification):
         self.path = path
@@ -153,13 +167,60 @@ class Workspace:
         )
         return {"status": "passed", **result}
 
+    def provision_npm(self):
+        manifest = self.path / "package.json"
+        if not manifest.is_file() or manifest.is_symlink() or not npm_verifier(self.verification):
+            return None
+        cache = npm_cache_directory()
+        if cache is None:
+            return None
+        if not self.image or not IMAGE_REFERENCE.fullmatch(self.image):
+            raise VerificationEnvironmentError("npm provisioning requires a valid base image")
+        with tempfile.TemporaryDirectory(prefix="relay-npm-") as directory:
+            context = Path(directory)
+            (context / manifest.name).write_bytes(manifest.read_bytes())
+            installer = "install"
+            for name in ("npm-shrinkwrap.json", "package-lock.json"):
+                lock = self.path / name
+                if lock.is_file() and not lock.is_symlink():
+                    (context / name).write_bytes(lock.read_bytes())
+                    installer = "ci"
+                    break
+            (context / "Dockerfile").write_text(
+                f"FROM {self.image}\n"
+                "WORKDIR /relay-dependencies\n"
+                "COPY *.json ./\n"
+                "RUN --mount=type=bind,from=npm_cache,target=/relay-npm-cache/_cacache "
+                f"npm {installer} --offline --cache=/relay-npm-cache --include=dev "
+                "--ignore-scripts --no-audit --no-fund && mkdir -p node_modules\n",
+                encoding="utf-8",
+            )
+            image_id = context / "image-id"
+            try:
+                build = subprocess.run(
+                    ["docker", "build", "--network", "none", "--build-context", f"npm_cache={cache}",
+                     "--iidfile", str(image_id), str(context)],
+                    capture_output=True, timeout=300, encoding="utf-8", errors="replace",
+                )
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise VerificationEnvironmentError(f"npm dependency preparation failed: {error}") from error
+            if build.returncode:
+                log = (build.stderr or build.stdout).strip()[-1500:]
+                raise VerificationEnvironmentError(f"npm dependency preparation failed in {self.image}: {log}")
+            return image_id.read_text(encoding="utf-8").strip()
+
     def verify(self):
+        dependency_image = self.provision_npm()
+        script = 'mkdir /tmp/project && cp -R /work/. /tmp/project/ && cd /tmp/project || exit 125; '
+        if dependency_image:
+            script += 'cp -R /relay-dependencies/node_modules ./ || exit 125; '
+        if npm_verifier(self.verification):
+            script += 'export npm_config_offline=true; '
         return self.run_verifier_container(
-            'mkdir /tmp/project && cp -R /work/. /tmp/project/ && cd /tmp/project || exit 125; exec "$@"',
-            self.verification, mount_workspace=True,
+            script + 'exec "$@"', self.verification, mount_workspace=True, image_override=dependency_image,
         )
 
-    def run_verifier_container(self, script, command_args, *, mount_workspace=False):
+    def run_verifier_container(self, script, command_args, *, mount_workspace=False, image_override=None):
         if not self.image:
             raise VerificationEnvironmentError("Configure a trusted verification image with --image")
         user = f"{os.getuid()}:{os.getgid()}" if hasattr(os, "getuid") else "65532:65532"
@@ -171,7 +232,7 @@ class Workspace:
         ]
         if mount_workspace:
             args.extend(["--mount", f"type=bind,src={self.path},dst=/work,readonly"])
-        args.extend([self.image, "-ec", script, "relay-verify", *command_args])
+        args.extend([image_override or self.image, "-ec", script, "relay-verify", *command_args])
         try:
             run = subprocess.run(args, capture_output=True, timeout=180, encoding="utf-8", errors="replace")
         except FileNotFoundError as error:
@@ -1814,14 +1875,18 @@ def run_project(args, repository, parser):
                 and identity.get("workflow", "classic") == args.workflow
                 and saved["workflow"]["stage"] == "verification-blocked"
             ) else None
-            if environment_pause and args.image:
-                approved_verifier = identity["verification"]
+            approved_verifier = identity["verification"] if environment_pause else None
+            if environment_pause and (args.image or (
+                (workspace.path / "package.json").is_file() and npm_verifier(approved_verifier["command"])
+                and npm_cache_directory() is not None
+            )):
                 approved_paths = identity["project"]["owners"][ticket["owner"]]
                 proposal = validated_execution_plan(
-                    {**approved_paths, "verificationCommand": approved_verifier["command"]},
+                    {**approved_paths, "verificationCommand": approved_verifier["command"],
+                     "image": approved_verifier["image"]},
                     ticket, args.image, workflow=args.workflow,
                 )
-                if args.image == approved_verifier["image"]:
+                if proposal["image"] == approved_verifier["image"]:
                     return proposal
             elif (cached and cached.get("ticket") == ticket and cached.get("base") == base
                     and cached.get("workflow", "classic") == args.workflow and not cached.get("verificationFailure")
@@ -2291,8 +2356,7 @@ def run_project(args, repository, parser):
                             status = ticket_execution_status().get(key, {}).get("status")
                             if status == "verification blocked":
                                 agent.terminal.result(f"Ticket {key}", "VERIFICATION BLOCKED",
-                                                      f"{error}\n\nIf you have a working offline image, restart with "
-                                                      f"`--image IMAGE` and use `/approve {key}` to retry the saved check. "
+                                                      f"{error}\n\nUse `/approve {key}` to retry the saved check. "
                                                       f"Use `/allow-path {key} PATH` for a separate file approval.",
                                                       accent="yellow", markdown=True)
                                 continue
