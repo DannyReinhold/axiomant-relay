@@ -19,7 +19,7 @@ import uuid
 from chat_input import ChatInput
 from model_stream import ModelError, ModelOutputLimit, Progress, RepeatedModelOutput, check_finish_reason, read_stream
 from context_budget import ContextBudget, compact_history, dump
-from execution_plan import confirm_execution, execution_project, validated_execution_plan
+from execution_plan import confirm_execution, execution_project, validate_write_path, validated_execution_plan
 from terminal import Terminal, clean
 
 
@@ -48,6 +48,7 @@ CHAT_HELP = [
         ("/tickets", "List titles, owners and dependencies"),
         ("/show ID", "View the complete ticket"),
         ("/drafts", "View all drafts as JSON"),
+        ("/allow-path ID PATH", "Approve one additional implementation file for a paused ticket"),
         ("/approve ID", "Review execution settings and run an eligible draft"),
         ("/apply [ID]", "Bring the latest saved ticket files into the project working tree"),
     ]),
@@ -258,8 +259,14 @@ class Workspace:
                 raise ValueError("Path gate denies new or changed symbolic links and submodules")
 
 
+class ExactWritePath(str):
+    """An operator-approved file that grants no access to descendants."""
+
+
 def matches(path, prefixes):
-    return any(path == prefix.rstrip("/") or path.startswith(prefix.rstrip("/") + "/") for prefix in prefixes)
+    return any(path == prefix.rstrip("/") or
+               (not isinstance(prefix, ExactWritePath) and path.startswith(prefix.rstrip("/") + "/"))
+               for prefix in prefixes)
 
 
 def tool(name, description, *parameters):
@@ -1040,6 +1047,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
     first_stage = "bootstrap" if bootstrap else ("coder" if direct else "test-engineer")
     state = resume or {"stage": first_stage, "head": initial, "testCommit": initial,
                        "testAttempts": 0, "coderAttempts": 0, "feedback": ""}
+    implementation_paths = [*owner.get("implementation", []),
+                            *(ExactWritePath(path) for path in state.get("approvedImplementationFiles", []))]
     if resume:
         workspace.git("reset", "--hard", state["head"])
         agent.terminal.status("Checkpoint", f"Resuming at {state['stage']}")
@@ -1130,7 +1139,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         evidence = escalation["verificationGate"]
         recovery_context = {**context, "commit": state["head"], "source": escalation["source"],
                             "findings": escalation["findings"], "availableRoles": list(destinations),
-                            "approvedPaths": {"implementation": owner.get("implementation", []),
+                            "approvedPaths": {"implementation": implementation_paths,
                                               "tests": owner.get("tests", [])},
                             "previousRecovery": state.get("plannerRecoveryDecision"),
                             "codeFindings": escalation.get("codeFindings"),
@@ -1173,7 +1182,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         elif stage == "planner-recovery":
             recover()
         elif stage == "bootstrap":
-            commit, _, _ = write("bootstrap", head, owner["implementation"], (), state["feedback"])
+            commit, _, _ = write("bootstrap", head, implementation_paths, (), state["feedback"])
             advance("bootstrap-gate", head=commit)
         elif stage == "bootstrap-gate":
             result = run_gate("bootstrap", head)
@@ -1207,11 +1216,11 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             code_findings = state.get("reviewCodeFindings") or (feedback if isinstance(feedback, str) else None)
             try:
                 commit, report, objection = write(
-                    stage, head, owner["implementation"], all_tests, feedback, state.get("approvedTests"),
+                    stage, head, implementation_paths, all_tests, feedback, state.get("approvedTests"),
                     code_findings=code_findings, allow_unchanged=bool(feedback) and not direct,
                 )
             except CoderProgressEscalation as error:
-                workspace.gate(state["testCommit"], owner["implementation"], all_tests)
+                workspace.gate(state["testCommit"], implementation_paths, all_tests)
                 if any(workspace.changes(head)):
                     tree = workspace.git("write-tree").strip()
                     snapshot = workspace.git("-c", "user.name=Relay Harness", "-c",
@@ -1220,7 +1229,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                                              "-m", f"{ticket['id']}: unfinished Coder work").strip()
                     state["head"] = snapshot
                 escalate("progress-reviewer", str(error))
-            workspace.gate(state["testCommit"], owner["implementation"], all_tests)
+            workspace.gate(state["testCommit"], implementation_paths, all_tests)
             if objection:
                 evidence = {"coder": objection, "verificationGate": state["feedback"], "gateCommit": head}
                 agent.event("coder", "review.test_objection", {**run_info, "commit": commit, **evidence})
@@ -1248,7 +1257,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             else:
                 escalate(stage, f"Coder: {evidence['coder']}\nReviewer: {verdict['findings']}", result)
         elif stage == "test-repair":
-            commit, report, original = write_tests(stage, head, owner["implementation"])
+            commit, report, original = write_tests(stage, head, implementation_paths)
             advance("test-repair-gate", head=commit, testRepairBase=original, testRepairReport=report,
                     testWorkBase=None, testAttempts=state["testAttempts"] + 1)
         elif stage == "test-repair-gate":
@@ -1541,13 +1550,17 @@ def run_project(args, repository, parser):
         workspace = Workspace(path, args.image, verification)
         workspace.git("checkout", "--detach", base)
 
-        def select_execution(ticket):
+        def select_execution(ticket, *, reuse_approved=False):
             key = ticket["id"]
             cached = execution_plans.get(key)
             if (cached and cached.get("ticket") == ticket and cached.get("base") == base
                     and cached.get("workflow", "classic") == args.workflow and not cached.get("verificationFailure")):
                 proposal = validated_execution_plan(cached["settings"], ticket, args.image, workflow=args.workflow)
+                if reuse_approved:
+                    return proposal
             else:
+                if reuse_approved:
+                    raise ValueError("The previous execution settings changed. Inspect the checkpoint before resuming.")
                 earlier = next((entry["settings"] for entry in reversed(list(execution_plans.values()))
                                 if entry["ticket"].get("owner") == ticket["owner"]
                                 and entry.get("workflow", "classic") == args.workflow), None)
@@ -1571,14 +1584,14 @@ def run_project(args, repository, parser):
             agent.event("harness", "execution.approved", {"ticket": key, "base": base, **proposal})
             return proposal
 
-        def execute(ticket):
+        def execute(ticket, *, scope_confirmed=False):
             nonlocal base
             if ticket["id"] in pending_escalations():
                 raise PlannerEscalation(pending_escalations()[ticket["id"]]["findings"])
             current_project = project
             current_workspace = workspace
             if project is None:
-                proposal = select_execution(ticket)
+                proposal = select_execution(ticket, reuse_approved=scope_confirmed)
                 if proposal is None:
                     return
                 current_project = execution_project(ticket, proposal)
@@ -1603,6 +1616,8 @@ def run_project(args, repository, parser):
                             resume = saved["workflow"]
                     except subprocess.CalledProcessError:
                         agent.terminal.status("Checkpoint", "Saved Git reference unavailable.", style="yellow")
+                if resume is None and (scope_confirmed or saved["workflow"].get("approvedImplementationFiles")):
+                    raise ValueError("The checkpoint with the extra file approval cannot be reused under these settings.")
                 if resume is None:
                     workflow_checkpoints.pop(key)
                     save_state()
@@ -1645,6 +1660,48 @@ def run_project(args, repository, parser):
             execution_outcomes.pop(key, None)
             base = commit
             save_state()
+
+        def allow_path(key, filename):
+            ticket = drafts.get(key)
+            saved = workflow_checkpoints.get(key)
+            if not ticket or not saved or key not in pending_escalations() or ticket_status(ticket, approved) != "draft":
+                raise ValueError("Choose a paused ticket in this project with a saved escalation.")
+            identity = saved["identity"]
+            if identity["repository"] != str(repository) or identity["base"] != base:
+                raise ValueError("This checkpoint belongs to a different project or base commit.")
+            progress = saved["workflow"]
+            escalation = progress["escalation"]
+            if recovery_stage(escalation["source"]) not in ("coder", "bootstrap"):
+                raise ValueError("This escalation is not at an implementation stage.")
+            filename = validate_write_path(filename)
+            owner = ticket["owner"]
+            owners = identity["project"]["owners"]
+            permitted = progress.get("approvedImplementationFiles", [])
+            if matches(filename, [*owners[owner]["implementation"], *(ExactWritePath(p) for p in permitted)]):
+                raise ValueError("This file is already inside the implementation scope.")
+            protected = [p for name, item in owners.items()
+                         for p in item.get("tests", []) + (item.get("implementation", []) if name != owner else [])]
+            if any(matches(filename.casefold(), [p.casefold()]) or matches(p.casefold(), [filename.casefold()])
+                   for p in protected):
+                raise ValueError("The file overlaps a protected test path or another owner's scope.")
+            agent.terminal.sections(f"Additional write permission · {key}", [
+                ("Checkpoint", [("Commit", progress["head"]), ("Additional file", filename)]),
+                ("Escalation", [("Reason", escalation.get("operatorQuestion", escalation["findings"]))]),
+            ], accent="yellow")
+            if input("Approve this one file and resume? [y/N] ").strip().casefold() not in ("y", "yes"):
+                agent.terminal.status("Path approval declined", "The checkpoint is still paused.", style="yellow")
+                return
+
+            result = escalation.get("verificationGate") or {}
+            destination = recovery_stage(escalation["source"])
+            progress.update(stage=destination, approvedImplementationFiles=[*permitted, filename],
+                            plannerRecoveryUsed=True, plannerRecoveryTarget=destination,
+                            feedback={**result, "source": "operatorPathApproval",
+                                      "findings": f"Resolve the saved escalation by updating only {filename}.",
+                                      "plannerGuidance": escalation.get("operatorQuestion", escalation["findings"])})
+            save_state()
+            agent.event("harness", "execution.path_approved", {"ticket": key, "commit": progress["head"], "path": filename})
+            execute(ticket, scope_confirmed=True)
 
         def apply_ticket_snapshot(key=None):
             nonlocal applied_snapshot
@@ -1747,7 +1804,7 @@ def run_project(args, repository, parser):
             if line.startswith("/"):
                 action, *arguments = line.split()
                 commands_with_id = {"/approve", "/show"}
-                commands_with_argument = commands_with_id | {"/thinking", "/apply", "/project"}
+                commands_with_argument = commands_with_id | {"/thinking", "/apply", "/project", "/allow-path"}
                 commands_without_arguments = {"/help", "/tickets", "/drafts", "/status", "/retry", "/quit"}
                 if action not in commands_with_argument | commands_without_arguments:
                     agent.terminal.status("Unknown command", "Use /help to see available commands.", style="yellow")
@@ -1764,6 +1821,24 @@ def run_project(args, repository, parser):
                     else:
                         agent.thinking_level = arguments[0]
                         agent.terminal.status("Thinking", agent.thinking_level, style="bold green")
+                    continue
+                if action == "/allow-path":
+                    parts = line.split(maxsplit=2)
+                    if len(parts) != 3:
+                        print("Usage: /allow-path ID PATH")
+                        continue
+                    key, filename = parts[1:]
+                    try:
+                        allow_path(key, filename)
+                    except (KeyboardInterrupt, EOFError):
+                        workspace.git("reset", "--hard", base)
+                        agent.terminal.status("Path approval interrupted", "Use /show to inspect the saved state.", style="yellow")
+                    except PlannerEscalation as error:
+                        workspace.git("reset", "--hard", base)
+                        agent.terminal.result(f"Ticket {key}", "ESCALATED TO OPERATOR", str(error), accent="red", markdown=True)
+                    except (KeyError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+                        workspace.git("reset", "--hard", base)
+                        agent.terminal.result("Path approval", "FAILED", str(error), accent="red")
                     continue
                 if action == "/apply":
                     if len(arguments) > 1:
@@ -1855,7 +1930,8 @@ def run_project(args, repository, parser):
                         except PlannerEscalation as error:
                             workspace.git("reset", "--hard", base)
                             agent.terminal.result(f"Ticket {key}", "ESCALATED TO PLANNER",
-                                                  f"{error}\n\nAsk the Planner to revise {key}.",
+                                                  f"{error}\n\nIf a required file needs write access, use /allow-path {key} PATH. "
+                                                  "For changes to requirements, ask the Planner.",
                                                   accent="red", markdown=True)
                         except (KeyError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
                             record_outcome(ticket, "failed", str(error))
