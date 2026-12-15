@@ -1371,6 +1371,15 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                            and (workspace.path / "package.json").is_file()
                            and bool(re.search(r"\b(?:ENOTCACHED|EAI_AGAIN|ENOTFOUND|ENETUNREACH)\b",
                                               escalation["findings"])))
+        def pause_for_choice(choice):
+            advance("operator-decision", operatorDecision=choice, operatorResponse=None)
+            agent.event("planner-recovery", "workflow.operator_decision_requested", {**run_info, **choice})
+            raise PlannerEscalation(choice["question"])
+
+        response = state.get("operatorResponse") or {}
+        if can_prepare_npm and response.get("action") != "prepare_npm_dependencies":
+            pause_for_choice(npm_download_choice(escalation["findings"]))
+
         destinations = {} if environment_blocked or state.get("plannerRecoveryUsed") else {role: stage}
         if "coder" in destinations and not direct and owner.get("tests"):
             destinations["test-engineer"] = "test-repair"
@@ -1441,12 +1450,10 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             agent.run("planner-recovery", recovery_context, tools, stop_after=stop_after)
         except ModelError as error:
             verdict.update(decision="operator", guidance=f"Planner could not decide: {error}")
-        if can_prepare_npm and not choice and not state.get("operatorResponse"):
-            choice = npm_download_choice(escalation["findings"])
         if choice:
-            advance("operator-decision", operatorDecision=choice, operatorResponse=None)
-            agent.event("planner-recovery", "workflow.operator_decision_requested", {**run_info, **choice})
-            raise PlannerEscalation(choice["question"])
+            pause_for_choice(choice)
+        if can_prepare_npm:
+            pause_for_choice(npm_download_choice(escalation["findings"]))
         if not verdict:
             verdict.update(decision="operator", guidance="Planner supplied no recovery decision.")
         event = {**run_info, "commit": state["head"], **verdict}
