@@ -342,6 +342,25 @@ class ExecutionApprovalTest(unittest.TestCase):
             self.assertEqual(len(attempts), 2)
             propose.assert_called_once()
 
+    def test_project_permissions_are_persistent_and_revocable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory).resolve()
+            harness.current_repository(repo)
+            settings = repo / ".git" / "axiomant-harness" / "settings.json"
+            with patch("sys.argv", ["harness.py", "--repository", str(repo), "--model", "local", "--plain"]), patch(
+                "builtins.input", side_effect=[
+                    "/permissions npm-download allow", "/permissions file add package.json", "/quit",
+                    "/permissions", "/permissions npm-download ask", "/permissions file remove package.json", "/quit",
+                ],
+            ), contextlib.redirect_stdout(io.StringIO()) as output:
+                harness.main()
+                self.assertEqual(json.loads(settings.read_text())["permissions"],
+                                 {"npm-download": "allow", "files": ["package.json"]})
+                harness.main()
+                self.assertIn("Exact files: package.json", output.getvalue())
+                self.assertEqual(json.loads(settings.read_text())["permissions"],
+                                 {"npm-download": "ask", "files": []})
+
     def test_project_settings_and_role_models_survive_restart(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             repo = Path(temp_dir).resolve()
