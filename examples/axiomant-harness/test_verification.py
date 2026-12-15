@@ -1,10 +1,11 @@
+import json
 import subprocess
 import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
-from harness import CoderProgressEscalation, ModelError, PlannerEscalation, VerificationEnvironmentError, Workspace, gate_context, implementation, legacy_recovery_stage
+from harness import Agent, CoderProgressEscalation, ModelError, PlannerEscalation, VerificationEnvironmentError, Workspace, gate_context, implementation, legacy_recovery_stage
 
 
 class VerificationTest(unittest.TestCase):
@@ -46,6 +47,23 @@ class VerificationTest(unittest.TestCase):
         self.assertEqual(context["verification"], {"image": "node:22-bookworm-slim", "preflight": "passed",
                                                    "command": ["node", "--test", "tests/game.test.js"],
                                                    "network": "disabled"})
+
+    def test_ticket_metrics_are_correlated_and_persist_even_on_pause(self):
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / "trace.jsonl"
+            agent = Agent("local", trace, plain=True)
+            with self.assertRaises(PlannerEscalation):
+                with agent.measure_ticket("T2", "classic", None, lambda: "operator-decision"):
+                    agent.event("coder", "model.responded", {"elapsedSeconds": 5, "usage": {"prompt_tokens": 400}})
+                    agent.event("verification", "build.completed", {"stage": "coder", "elapsedSeconds": 1})
+                    raise PlannerEscalation("Needs permission")
+            record = json.loads(trace.with_name("ticket-metrics.jsonl").read_text())
+            self.assertEqual(record["outcome"], "paused")
+            self.assertEqual(record["measurements"]["model"]["coder"]["usage"], {"prompt_tokens": 400})
+            self.assertEqual(record["measurements"]["gates"]["coder"]["seconds"], 1)
+            events = [json.loads(line) for line in trace.read_text().splitlines()]
+            self.assertTrue(all(event["value"]["attemptId"] == record["attemptId"] for event in events))
+            self.assertEqual(dict(agent.ticket_timing("T2"))["Measured attempts"], 1)
 
     def test_native_loader_failure_is_not_a_red_test(self):
         error = "ERR_DLOPEN_FAILED: rollup.node: failed to map segment from shared object"
@@ -257,6 +275,7 @@ class CoderGateTest(unittest.TestCase):
                       "feedback": "", "coderAttempts": 0}
         self.workspace.git.return_value = "coder-snapshot"
         self.workspace.git.side_effect = None
+        self.workspace.verify.return_value = {"exitCode": 1, "log": "Assertion failed"}
         saved = []
 
         def run(role, context, tools, **kwargs):
@@ -264,6 +283,7 @@ class CoderGateTest(unittest.TestCase):
                 raise CoderProgressEscalation("Coder used all calls.")
             self.assertEqual(role, "planner-recovery")
             self.assertEqual(context["commit"], "coder-snapshot")
+            self.assertEqual(context["verificationGate"]["log"], "Assertion failed")
             tools["submit_recovery"][1](decision="operator", guidance="Review Coder progress.")
 
         self.agent.run.side_effect = run
@@ -271,8 +291,19 @@ class CoderGateTest(unittest.TestCase):
             implementation(self.agent, self.workspace, "base",
                            {"owners": {"game": {"tests": ["tests"], "implementation": ["src"]}}},
                            {"id": "T2", "owner": "game"}, resume=checkpoint, save_checkpoint=saved.append)
-        self.assertEqual(saved[0]["stage"], "planner-recovery")
+        self.assertEqual(saved[0]["stage"], "coder-progress-gate")
         self.assertEqual(saved[0]["head"], "coder-snapshot")
+        self.workspace.verify.assert_called_once()
+
+    def test_legacy_progress_escalation_can_verify_the_saved_coder_snapshot(self):
+        checkpoint = {
+            "stage": "planner-escalation", "plannerRecoveryUsed": True,
+            "head": "saved-code", "testCommit": "saved-tests",
+            "escalation": {"source": "progress-reviewer", "findings": "Coder used all calls."},
+        }
+        self.assertEqual(legacy_recovery_stage(checkpoint), "coder-progress-gate")
+        checkpoint["progressGateChecked"] = True
+        self.assertIsNone(legacy_recovery_stage(checkpoint))
 
     def test_legacy_manifest_escalation_reopens_review_without_dependency_keyword(self):
         checkpoint = {
