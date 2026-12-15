@@ -105,6 +105,13 @@ def dependency_setup_failed(log):
     return bool(re.search(r"(?im)^npm (?:err!|error) code (?:EAI_AGAIN|ENETUNREACH|ENOTFOUND|ENOTCACHED)\b", log))
 
 
+def verifier_blocker_message(evidence):
+    if re.search(r"\bENOTCACHED\b", evidence):
+        return ("The offline npm cache is incomplete. The saved tests could not run. "
+                "Retry after the required packages are available offline.\n\n" + evidence)
+    return evidence
+
+
 class VerificationEnvironmentError(RuntimeError):
     """The verifier could not run in the approved environment."""
 
@@ -205,7 +212,10 @@ class Workspace:
             except (OSError, subprocess.TimeoutExpired) as error:
                 raise VerificationEnvironmentError(f"npm dependency preparation failed: {error}") from error
             if build.returncode:
-                log = (build.stderr or build.stdout).strip()[-1500:]
+                output = (build.stderr or build.stdout).strip()
+                cache_errors = [line for line in output.splitlines()
+                                if "ENOTCACHED" in line or "no cached response is available" in line]
+                log = "\n".join(cache_errors[-4:])[-1500:] if cache_errors else output[-1500:]
                 raise VerificationEnvironmentError(f"npm dependency preparation failed in {self.image}: {log}")
             return image_id.read_text(encoding="utf-8").strip()
 
@@ -1344,6 +1354,11 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                             "operatorResponse": state.get("operatorResponse"),
                             "codeFindings": escalation.get("codeFindings"),
                             "verificationGate": gate_context(evidence, tools) if isinstance(evidence, dict) else evidence}
+        if environment_blocked:
+            recovery_context["verifierStatus"] = (
+                "The saved verification attempt failed before tests ran. Explain with the recorded evidence only. "
+                "A proposed setup, operator answer or retry instruction does not prove that the verifier was fixed."
+            )
         tools["submit_recovery"] = (
             tool("submit_recovery", "Authorize one scoped retry for an available role, or ask the operator.",
                  "decision", "guidance"), submit,
@@ -1386,8 +1401,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         state.update(plannerRecoveryUsed=True, plannerRecoveryDecision=verdict)
         if verdict["decision"] == "operator":
             if environment_blocked:
-                advance("verification-blocked", escalation={**escalation, "operatorQuestion": verdict["guidance"]})
-                raise PlannerEscalation(verdict["guidance"])
+                advance("verification-blocked")
+                raise PlannerEscalation(verifier_blocker_message(escalation["findings"]))
             pause_for_operator(escalation, verdict["guidance"])
         agent.terminal.result("Planner", f"RETRY {verdict['decision'].upper()}", verdict["guidance"],
                               accent="yellow", markdown=True)
@@ -1909,7 +1924,6 @@ def run_project(args, repository, parser):
             approved_verifier = identity["verification"] if environment_pause else None
             if environment_pause and (reuse_approved or args.image or (
                 (workspace.path / "package.json").is_file() and npm_verifier(approved_verifier["command"])
-                and npm_cache_directory() is not None
             )):
                 approved_paths = identity["project"]["owners"][ticket["owner"]]
                 proposal = validated_execution_plan(
@@ -2071,7 +2085,8 @@ def run_project(args, repository, parser):
             if not confirmed:
                 agent.terminal.sections(f"Additional write permission · {key}", [
                     ("Checkpoint", [("Commit", progress["head"]), ("Additional file", filename)]),
-                    ("Escalation", [("Reason", escalation.get("operatorQuestion", escalation["findings"]))]),
+                    ("Escalation", [("Reason", escalation["findings"] if verification_blocked else
+                                             escalation.get("operatorQuestion", escalation["findings"]))]),
                 ], accent="yellow")
                 if not confirm_execution(clean(f"{key} with write access to {filename}")):
                     agent.terminal.status("Path approval declined", "The checkpoint is still paused.", style="yellow")
@@ -2383,8 +2398,10 @@ def run_project(args, repository, parser):
                             workspace.git("reset", "--hard", base)
                             status = ticket_execution_status().get(key, {}).get("status")
                             if status == "verification blocked":
+                                evidence = workflow_checkpoints[key]["workflow"]["escalation"]["findings"]
+                                message = verifier_blocker_message(evidence)
                                 agent.terminal.result(f"Ticket {key}", "VERIFICATION BLOCKED",
-                                                      f"{error}\n\nUse `/approve {key}` to retry the saved check. "
+                                                      f"{message}\n\nUse `/approve {key}` to retry the saved check. "
                                                       "Use /help for commands to grant write access to a specific file.",
                                                       accent="yellow", markdown=True)
                                 continue
