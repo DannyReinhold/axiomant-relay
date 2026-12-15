@@ -407,21 +407,28 @@ class ExecutionApprovalTest(unittest.TestCase):
                     raise harness.PlannerEscalation("Vitest missing")
                 self.assertEqual(workspace.image, "vitest-offline:1")
                 self.assertEqual(resume["recoveryStage"], "test-gate")
+                self.assertEqual(resume["approvedImplementationFiles"], ["package.json"])
+                self.assertEqual(workspace.verification, PLAN["verificationCommand"])
                 self.assertEqual(workspace.git("show", resume["head"] + ":index.html"), "tests checkpoint fixture")
                 return resume["head"]
 
             with patch.dict(os.environ, {"RELAY_MODEL_ENDPOINT": "http://127.0.0.1:1"}), patch(
                 "sys.argv", cmdline
             ), patch("harness.propose_execution", side_effect=[
-                PLAN, harness.PlannerEscalation("Offline image is missing Vitest"), {**PLAN, "image": "vitest-offline:1"},
+                PLAN, harness.PlannerEscalation("Offline image is missing Vitest"),
             ]) as propose, patch(
                 "harness.implementation", side_effect=implement
             ), patch("builtins.input", side_effect=[
-                f"/approve {key}", "", "/quit", f"/approve {key}", "/quit", f"/approve {key}", "", "/quit",
+                f"/approve {key}", "", "/quit",
+                f"/approve {key}", f"/allow-path {key} package.json", "yes", "/quit",
+                f"/approve {key}", "", "/quit",
             ]), contextlib.redirect_stdout(io.StringIO()) as output:
                 harness.main()
                 harness.main()
-                harness.main()
+                with patch("sys.argv", [*cmdline, "--image", "vitest-offline:1"]):
+                    harness.main()
+            self.assertEqual(propose.call_count, 2)
+            self.assertIn("Path approved", output.getvalue())
             self.assertIn("VERIFICATION BLOCKED", output.getvalue())
             self.assertNotIn("FAILED", output.getvalue())
             self.assertEqual(len(attempts), 2)
