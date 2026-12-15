@@ -2370,15 +2370,27 @@ def run_project(args, repository, parser):
                     recovering_verifier and {**saved["identity"], "verification": identity["verification"]} == identity
                 )
                 if compatible:
-                    try:
-                        workspace.git("fetch", "--no-tags", "--", str(repository), saved["ref"])
-                        if workspace.git("rev-parse", "FETCH_HEAD").strip() == saved["workflow"]["head"]:
-                            resume = saved["workflow"]
-                    except subprocess.CalledProcessError:
-                        agent.terminal.status("Checkpoint", "Saved Git reference unavailable.", style="yellow")
+                    checkpoint = saved["workflow"]["head"]
+                    if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", checkpoint):
+                        raise ValueError("The saved checkpoint does not identify a full Git commit.")
+                    for source in (saved["ref"], checkpoint):
+                        try:
+                            workspace.git("fetch", "--no-tags", "--", str(repository), source)
+                        except subprocess.CalledProcessError:
+                            pass
+                        # Local clones can already contain the object even if the ref was deleted.
+                        try:
+                            if workspace.git("cat-file", "-t", checkpoint).strip() == "commit":
+                                resume = saved["workflow"]
+                                if source == checkpoint:
+                                    agent.terminal.status("Checkpoint", f"Restored from commit {checkpoint[:12]}.")
+                                break
+                        except subprocess.CalledProcessError:
+                            pass
+                    if resume is None:
+                        raise ValueError(f"Saved checkpoint commit {checkpoint} is unavailable locally. "
+                                         "The checkpoint record and permissions were kept.")
                 if resume is None and (recovering_verifier or scope_confirmed or saved["workflow"].get("approvedImplementationFiles")):
-                    if compatible:
-                        raise ValueError("The saved checkpoint Git reference could not be restored.")
                     raise ValueError("The saved checkpoint does not match the ticket, base, workflow or execution settings.")
                 if resume is None:
                     workflow_checkpoints.pop(key)
