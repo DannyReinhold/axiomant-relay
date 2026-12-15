@@ -219,25 +219,20 @@ class CoderGateTest(unittest.TestCase):
             self.workspace.verify.side_effect = VerificationEnvironmentError("npm error code ENOTCACHED")
             saved = []
 
-            def recovery(role, context, tools, **options):
-                self.assertEqual(role, "planner-recovery")
-                self.assertIn("request_npm_download", tools)
-                tools["submit_recovery"][1](decision="operator", guidance="Retry when ready.")
-
-            self.agent.run.side_effect = recovery
             with self.assertRaisesRegex(PlannerEscalation, "registry.npmjs.org"):
                 implementation(
                     self.agent, self.workspace, "base",
                     {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}},
                     {"id": "TICKET-1", "owner": "game"},
-                    resume={"stage": "test-gate", "head": "existing-tests", "testAttempts": 1},
+                    resume={"stage": "test-gate", "head": "existing-tests", "testAttempts": 1,
+                            "operatorResponse": {"answer": "The old verifier decision is settled."}},
                     save_checkpoint=saved.append,
                 )
             decision = saved[-1]["operatorDecision"]
             self.assertEqual(saved[-1]["stage"], "operator-decision")
             self.assertEqual(decision["action"], "prepare_npm_dependencies")
             self.assertEqual(decision["options"][1], "Keep verification paused")
-            self.assertFalse(self.workspace.allow_npm_download is True)
+            self.agent.run.assert_not_called()
 
     def test_unchanged_coder_handoff_keeps_commit_and_routes_to_review(self):
         for red in (False, True):
