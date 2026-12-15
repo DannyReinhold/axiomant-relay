@@ -18,6 +18,13 @@ except ImportError:
     Console = None
 
 
+WELCOME_ART = """   A   X   X IIIII  OOO  M   M   A   N   N TTTTT
+  A A   X X    I   O   O MM MM  A A  NN  N   T
+ AAAAA   X     I   O   O M M M AAAAA N N N   T
+ A   A  X X    I   O   O M   M A   A N  NN   T
+ A   A X   X IIIII  OOO  M   M A   A N   N   T"""
+
+
 TICKET_STATUS_STYLES = {
     "draft": "cyan",
     "blocked": "yellow",
@@ -48,6 +55,18 @@ class Terminal:
         self.fragments = []
         self.footer = ""
         self.updated = 0.0
+
+    def welcome(self):
+        title = "Welcome to Axiomant Relay"
+        credit = "Developed by Danny Reinhold with AI assistance."
+        if self.console is None:
+            print(f"{WELCOME_ART}\n\n{title}\n{credit}\n", flush=True)
+            return
+        blocks = [Text(title, style="bold"), Text(credit, style="dim")]
+        if self.console.width >= max(map(len, WELCOME_ART.splitlines())) + 4:
+            blocks[:0] = [Text(WELCOME_ART, style="bold bright_cyan"), Text()]
+        self.console.print(Panel(Group(*blocks), border_style="cyan", padding=(1, 1),
+                                 expand=False))
 
     def status(self, label, message, *, style="dim"):
         if self.console is None:
