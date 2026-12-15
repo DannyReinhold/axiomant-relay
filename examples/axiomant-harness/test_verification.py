@@ -161,15 +161,16 @@ class CoderGateTest(unittest.TestCase):
                 self.assertEqual(context["commit"], head)
                 self.assertEqual(context["availableRoles"], [])
                 self.assertIn("Vitest is missing offline", context["verificationGate"]["environmentError"])
-                tools["submit_recovery"][1](decision="operator", guidance="Use an image with Vitest installed.")
+                tools["submit_recovery"][1](decision="operator", guidance="Verifier correction is settled.")
 
         self.agent.run.side_effect = run
-        with self.assertRaisesRegex(PlannerEscalation, "image with Vitest"):
+        with self.assertRaisesRegex(PlannerEscalation, "Vitest is missing offline"):
             implementation(self.agent, self.workspace, "base",
                            {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}},
                            {"id": "TICKET-1", "owner": "game"}, resume=initial, save_checkpoint=saved.append)
         self.assertEqual(saved[-1]["stage"], "verification-blocked")
         self.assertEqual(saved[-1]["recoveryStage"], "test-gate")
+        self.assertNotIn("operatorQuestion", saved[-1]["escalation"])
         self.assertEqual(saved[-1]["head"], head)
         self.assertEqual([call.args[0] for call in self.agent.run.call_args_list], ["test-engineer", "planner-recovery"])
 
