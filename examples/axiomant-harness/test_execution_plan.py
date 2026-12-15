@@ -257,6 +257,42 @@ class ExecutionApprovalTest(unittest.TestCase):
             self.assertEqual(worker.call_count, 2)
             self.assertIn(key, json.loads(state.read_text())["approved"])
 
+    def test_resume_recovers_checkpoint_commit_after_reference_is_deleted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory).resolve()
+            harness.current_repository(repo)
+            out = repo / ".git" / "axiomant-harness"
+            out.mkdir()
+            state = out / "state.json"
+            key = TICKET["id"]
+            state.write_text(json.dumps({"drafts": {key: TICKET}}), encoding="utf-8")
+            cmdline = ["harness.py", "--repository", str(repo), "--model", "fixture", "--plain"]
+
+            def implement(agent, workspace, initial, project, ticket, *, resume, save_checkpoint):
+                if resume is None:
+                    (workspace.path / "index.html").write_text("saved coder output", encoding="utf-8")
+                    workspace.git("add", "index.html")
+                    workspace.git("-c", "user.name=Test", "-c", "user.email=test@example.com",
+                                  "commit", "-m", "Checkpoint")
+                    head = workspace.git("rev-parse", "HEAD").strip()
+                    save_checkpoint({"stage": "coder", "head": head})
+                    raise ValueError("first run interrupted")
+                self.assertEqual(workspace.git("show", resume["head"] + ":index.html"), "saved coder output")
+                self.assertNotEqual(resume["head"], initial)
+                return resume["head"]
+
+            with patch("sys.argv", cmdline), patch("harness.propose_execution", return_value=PLAN), patch(
+                "harness.implementation", side_effect=implement
+            ) as worker, patch("builtins.input", side_effect=[
+                f"/approve {key}", "", "/quit", f"/approve {key}", "/quit",
+            ]), contextlib.redirect_stdout(io.StringIO()):
+                harness.main()
+                ref = json.loads(state.read_text())["workflowCheckpoints"][key]["ref"]
+                harness.command(["git", "-C", str(repo), "update-ref", "-d", ref])
+                harness.main()
+            self.assertEqual(worker.call_count, 2)
+            self.assertIn(key, json.loads(state.read_text())["approved"])
+
     def test_operator_can_preapprove_one_file_for_an_unstarted_ticket(self):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory).resolve()
