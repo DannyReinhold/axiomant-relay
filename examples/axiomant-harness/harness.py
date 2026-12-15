@@ -2255,10 +2255,8 @@ def run_project(args, repository, parser):
             progress = saved["workflow"] if same_checkpoint else None
             environment_pause = progress if progress and progress["stage"] == "verification-blocked" else None
             approved_verifier = identity.get("verification")
-            if progress and legacy_recovery_stage(progress) and (
-                legacy_recovery_stage(progress) in ("test-gate", "test-reviewer", "coder-progress-gate")
-                or (progress.get("operatorResponse") or {}).get("selectedOption") is not None
-            ) and not args.image:
+            if progress and not environment_pause and args.image in (None, approved_verifier["image"]):
+                agent.terminal.status("Execution", f"Resuming {key} with its saved execution settings.")
                 return validated_execution_plan(
                     {**identity["project"]["owners"][ticket["owner"]], "image": approved_verifier["image"],
                      "verificationCommand": approved_verifier["command"]}, ticket, workflow=args.workflow,
@@ -2379,7 +2377,9 @@ def run_project(args, repository, parser):
                     except subprocess.CalledProcessError:
                         agent.terminal.status("Checkpoint", "Saved Git reference unavailable.", style="yellow")
                 if resume is None and (recovering_verifier or scope_confirmed or saved["workflow"].get("approvedImplementationFiles")):
-                    raise ValueError("The checkpoint with the extra file approval cannot be reused under these settings.")
+                    if compatible:
+                        raise ValueError("The saved checkpoint Git reference could not be restored.")
+                    raise ValueError("The saved checkpoint does not match the ticket, base, workflow or execution settings.")
                 if resume is None:
                     workflow_checkpoints.pop(key)
                     save_state()
