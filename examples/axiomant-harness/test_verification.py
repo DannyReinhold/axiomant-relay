@@ -65,6 +65,8 @@ class VerificationTest(unittest.TestCase):
                 workspace = Workspace(project, "node:20", ["npx", "vitest", "run", "tests/engine.test.ts"])
 
                 def docker(args, **options):
+                    if args[1:3] == ["image", "inspect"]:
+                        return subprocess.CompletedProcess(args, 1)
                     if args[1] == "build":
                         context = Path(args[-1])
                         expected = {"package.json", "Dockerfile"}
@@ -92,7 +94,42 @@ class VerificationTest(unittest.TestCase):
                     "harness.subprocess.run", side_effect=docker
                 ) as run:
                     self.assertEqual(workspace.verify(), {"exitCode": 1, "log": "assertion failed"})
-                    self.assertEqual(run.call_count, 2)
+                    self.assertEqual(run.call_count, 3)
+
+    def test_approved_npm_download_is_consumed_and_result_is_reused_offline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            (project / "package.json").write_text('{"devDependencies":{"vitest":"2.0.5"}}', encoding="utf-8")
+            workspace = Workspace(project, "node:20", ["npx", "vitest", "run"])
+            prepared = None
+
+            def docker(args, **options):
+                nonlocal prepared
+                if args[1:3] == ["image", "inspect"]:
+                    return subprocess.CompletedProcess(args, int(args[-1] != prepared))
+                if args[1] == "build":
+                    self.assertEqual(args[args.index("--network") + 1], "default")
+                    self.assertNotIn("--build-context", args)
+                    recipe = (Path(args[-1]) / "Dockerfile").read_text(encoding="utf-8")
+                    self.assertIn("--registry=https://registry.npmjs.org", recipe)
+                    self.assertIn("--ignore-scripts", recipe)
+                    prepared = args[args.index("--tag") + 1]
+                    Path(args[args.index("--iidfile") + 1]).write_text(prepared, encoding="utf-8")
+                else:
+                    self.assertEqual(args[args.index("--network") + 1], "none")
+                    self.assertIn("npm_config_offline=true", args[args.index("-ec") + 1])
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+            with patch("harness.npm_cache_directory", return_value=None), patch(
+                "harness.subprocess.run", side_effect=docker
+            ) as run:
+                self.assertIsNone(workspace.provision_npm())
+                self.assertEqual(run.call_count, 1)
+                workspace.allow_npm_download = True
+                self.assertEqual(workspace.verify()["exitCode"], 0)
+                self.assertFalse(workspace.allow_npm_download)
+                self.assertEqual(workspace.verify()["exitCode"], 0)
+                self.assertEqual(sum(call.args[0][1] == "build" for call in run.call_args_list), 1)
 
     def test_ordinary_red_test_is_returned_to_agent(self):
         result = subprocess.CompletedProcess([], 1, stdout="assertion failed", stderr="")
@@ -173,6 +210,34 @@ class CoderGateTest(unittest.TestCase):
         self.assertNotIn("operatorQuestion", saved[-1]["escalation"])
         self.assertEqual(saved[-1]["head"], head)
         self.assertEqual([call.args[0] for call in self.agent.run.call_args_list], ["test-engineer", "planner-recovery"])
+
+    def test_npm_environment_blocker_offers_an_executable_operator_decision(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.workspace.path = Path(directory)
+            (self.workspace.path / "package.json").write_text("{}", encoding="utf-8")
+            self.workspace.verification_settings.return_value["command"] = ["npx", "vitest", "run"]
+            self.workspace.verify.side_effect = VerificationEnvironmentError("npm error code ENOTCACHED")
+            saved = []
+
+            def recovery(role, context, tools, **options):
+                self.assertEqual(role, "planner-recovery")
+                self.assertIn("request_npm_download", tools)
+                tools["submit_recovery"][1](decision="operator", guidance="Retry when ready.")
+
+            self.agent.run.side_effect = recovery
+            with self.assertRaisesRegex(PlannerEscalation, "registry.npmjs.org"):
+                implementation(
+                    self.agent, self.workspace, "base",
+                    {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}},
+                    {"id": "TICKET-1", "owner": "game"},
+                    resume={"stage": "test-gate", "head": "existing-tests", "testAttempts": 1},
+                    save_checkpoint=saved.append,
+                )
+            decision = saved[-1]["operatorDecision"]
+            self.assertEqual(saved[-1]["stage"], "operator-decision")
+            self.assertEqual(decision["action"], "prepare_npm_dependencies")
+            self.assertEqual(decision["options"][1], "Keep verification paused")
+            self.assertFalse(self.workspace.allow_npm_download is True)
 
     def test_unchanged_coder_handoff_keeps_commit_and_routes_to_review(self):
         for red in (False, True):
