@@ -4,6 +4,8 @@ from base64 import b64encode
 from io import BytesIO
 import sys
 
+from terminal import clean
+
 try:
     from prompt_toolkit import PromptSession
     from prompt_toolkit.key_binding import KeyBindings
@@ -51,7 +53,8 @@ def prompt_bindings(paste_image=None):
 
 
 class ChatInput:
-    def __init__(self):
+    def __init__(self, *, model_name=None):
+        self.model_name = model_name
         self.editor = None
         self.image = None
         self.image_status = ""
@@ -72,14 +75,16 @@ class ChatInput:
         self.image_status = ""
 
     def toolbar(self):
-        return ("Enter: send  |  Shift+Enter or Ctrl+J: newline  |  Ctrl+G: paste image"
+        model = f"Model: {clean(self.model_name())}  |  " if self.model_name else ""
+        return (model + "Enter: send  |  Shift+Enter or Ctrl+J: newline  |  Ctrl+G: paste image"
                 + (f"  |  {self.image_status}" if self.image_status else ""))
 
     def read(self):
         if self.editor is not None:
             line = self.editor.prompt("You> ", bottom_toolbar=self.toolbar).strip()
         else:
-            line = input("You> ").strip()
+            model = f" [{clean(self.model_name())}]" if self.model_name else ""
+            line = input(f"You{model}> ").strip()
         if line != "/compose":
             return line
         print("Enter adds lines. Type /send to submit or /cancel to discard.")
