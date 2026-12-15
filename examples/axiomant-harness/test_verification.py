@@ -115,6 +115,8 @@ class CoderGateTest(unittest.TestCase):
                 def run(role, context, tools, **options):
                     if role == "coder":
                         tools["submit_work"][1](summary=evidence)
+                    elif role == "planner-recovery":
+                        tools["submit_recovery"][1](decision="operator", guidance="Clarify the requirement.")
                     else:
                         self.assertEqual(role, "reviewer")
                         self.assertEqual(context["reviewCommit"], head)
@@ -137,7 +139,8 @@ class CoderGateTest(unittest.TestCase):
                 else:
                     self.assertEqual(implementation(*args, resume=resume), head)
                     self.workspace.verify.assert_called_once()
-                self.assertEqual([call.args[0] for call in self.agent.run.call_args_list], ["coder", "reviewer"])
+                self.assertEqual([call.args[0] for call in self.agent.run.call_args_list],
+                                 ["coder", "reviewer", "planner-recovery"] if red else ["coder", "reviewer"])
                 self.workspace.git.assert_called_once_with("reset", "--hard", head)
 
     def test_interrupted_test_work_is_saved_and_can_be_submitted_on_resume(self):
@@ -169,6 +172,8 @@ class CoderGateTest(unittest.TestCase):
             if role == "test-engineer":
                 self.assertIn("saved from this unfinished attempt", context["resumeGuidance"])
                 tools["submit_work"][1](summary="Existing staged tests are ready.")
+            elif role == "planner-recovery":
+                tools["submit_recovery"][1](decision="operator", guidance="Clarify the requirement.")
             else:
                 self.assertEqual(role, "test-reviewer")
                 self.assertEqual(context["reviewCommit"], "test-snapshot")
@@ -277,6 +282,8 @@ class CoderGateTest(unittest.TestCase):
                             raise RuntimeError("Coder received reviewer findings")
                         self.assertIn("submit_test_objection", stop_after)
                         tools["submit_test_objection"][1](evidence="document lookup never returns the canvas stub")
+                    elif role == "planner-recovery":
+                        tools["submit_recovery"][1](decision="operator", guidance="Clarify the fixture contract.")
                     elif role == "test-engineer":
                         self.assertEqual(context["allowedPaths"], ["test.js"])
                         self.assertEqual(context["feedback"]["findings"], "reviewed fixture binding")
@@ -336,7 +343,10 @@ class CoderGateTest(unittest.TestCase):
 
                 def run(role, context, tools, **options):
                     calls.append(role)
-                    if role == "planner-recovery":
+                    if role == "planner-recovery" and context["previousRecovery"]:
+                        self.assertEqual(context["availableRoles"], [])
+                        tools["submit_recovery"][1](decision="operator", guidance="The retry did not resolve the test.")
+                    elif role == "planner-recovery":
                         self.assertEqual(context["commit"], "saved-tests")
                         self.assertEqual(context["availableRoles"], ["test-engineer"])
                         self.assertNotIn("edit_text", tools)
@@ -352,12 +362,39 @@ class CoderGateTest(unittest.TestCase):
                     implementation(self.agent, self.workspace, "base",
                                    {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}},
                                    {"id": "TICKET-1", "owner": "game"}, resume=resume, save_checkpoint=saved.append)
-                expected = ["planner-recovery", "test-engineer", "test-reviewer"] if decision == "test-engineer" else ["planner-recovery"]
+                expected = ["planner-recovery", "test-engineer", "test-reviewer", "planner-recovery"] if decision == "test-engineer" else ["planner-recovery"]
                 self.assertEqual(calls, expected)
                 self.assertEqual(saved[0]["stage"], "planner-recovery")
                 self.assertEqual(saved[-1]["stage"], "planner-escalation")
                 self.assertTrue(saved[-1]["plannerRecoveryUsed"])
-                self.assertEqual(saved[-1]["plannerRecoveryDecision"]["decision"], decision)
+                self.assertEqual(saved[-1]["plannerRecoveryDecision"]["decision"], "operator")
+
+    def test_review_escalation_is_triaged_with_current_write_scope(self):
+        head = "scaffold-with-green-gate"
+        resume = {"stage": "reviewer", "head": head, "testCommit": "tests",
+                  "report": "Scaffold checked", "testAttempts": 1, "coderAttempts": 1,
+                  "gate": {"exitCode": 0, "log": "unit tests passed"}}
+        saved = []
+
+        def run(role, context, tools, **options):
+            if role == "reviewer":
+                tools["submit_verdict"][1](decision="escalate", findings="CI workflow path denied")
+            else:
+                self.assertEqual(role, "planner-recovery")
+                self.assertEqual(context["commit"], head)
+                self.assertEqual(context["approvedPaths"]["implementation"], ["src"])
+                self.assertEqual(context["availableRoles"], ["coder", "test-engineer"])
+                self.assertNotIn("apply_patch", tools)
+                tools["submit_recovery"][1](decision="operator", guidance="Approve .github/workflows/ci.yml?")
+
+        self.agent.run.side_effect = run
+        with self.assertRaisesRegex(PlannerEscalation, "Approve .github/workflows/ci.yml"):
+            implementation(self.agent, self.workspace, "base",
+                           {"owners": {"game": {"tests": ["tests"], "implementation": ["src"]}}},
+                           {"id": "TICKET-1", "owner": "game"}, resume=resume, save_checkpoint=saved.append)
+        self.assertEqual(saved[0]["stage"], "planner-recovery")
+        self.assertEqual(saved[-1]["head"], head)
+        self.assertEqual(saved[-1]["escalation"]["operatorQuestion"], "Approve .github/workflows/ci.yml?")
 
     def test_persistently_red_coder_gate_escalates_after_two_repairs(self):
         saved = []
@@ -382,7 +419,7 @@ class CoderGateTest(unittest.TestCase):
                 saved = []
                 with self.assertRaisesRegex(PlannerEscalation, "Ticket requirement checked"):
                     self.implementation(codes, save_checkpoint=saved.append, **verdicts)
-                self.assertEqual(self.roles[-1], role)
+                self.assertEqual(self.roles[-2:], [role, "planner-recovery"])
                 self.assertEqual(saved[-1]["stage"], "planner-escalation")
                 self.assertEqual(saved[-1]["escalation"]["source"], role)
 
