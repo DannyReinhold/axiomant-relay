@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from harness import Agent, CoderProgressEscalation, ModelOutputLimit, tool
+from harness import Agent, CoderProgressEscalation, ModelOutputLimit, WritePathDenied, tool
 
 
 def patch_call(call_id, text):
@@ -46,6 +46,27 @@ class WriterRetryTest(unittest.TestCase):
             self.assertEqual(len(recoveries), 1)
             self.assertEqual(recoveries[0]["tool_choice"]["function"]["name"], "apply_patch")
             self.assertEqual(recoveries[0]["reasoning_effort"], "none")
+
+    def test_test_engineer_gets_redirected_after_write_scope_denial(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            agent = Agent("fixture", Path(directory) / "trace.jsonl", plain=True)
+
+            def denied(patch):
+                raise WritePathDenied("Path gate denied lib/engine.js")
+
+            def request(role, turn, body):
+                if turn == 1:
+                    self.assertIn("product implementation may be absent", body["messages"][0]["content"])
+                    return patch_call("one", "outside scope")
+                result = json.loads(body["messages"][-1]["content"])
+                self.assertEqual(result["error"], "Path gate denied lib/engine.js")
+                self.assertIn("Missing product code is expected", result["nextAction"])
+                self.assertIn("do not try another product path", result["nextAction"])
+                return {"content": "done"}
+
+            agent.request = request
+            tools = {"apply_patch": (tool("apply_patch", "Write a patch", "patch"), denied)}
+            self.assertEqual(agent.run("test-engineer", {"allowedPaths": ["tests"]}, tools), "done")
 
     def test_second_length_stop_is_reported(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(
