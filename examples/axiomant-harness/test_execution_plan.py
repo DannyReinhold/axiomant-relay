@@ -293,6 +293,45 @@ class ExecutionApprovalTest(unittest.TestCase):
             self.assertEqual(worker.call_count, 2)
             self.assertIn(key, json.loads(state.read_text())["approved"])
 
+    def test_restart_replaces_unavailable_checkpoint_and_keeps_ticket_grants(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory).resolve()
+            harness.current_repository(repo)
+            out = repo / ".git" / "axiomant-harness"
+            out.mkdir()
+            state = out / "state.json"
+            key = TICKET["id"]
+            filename = "src/engine/index.js"
+            state.write_text(json.dumps({"drafts": {key: TICKET}}), encoding="utf-8")
+            cmdline = ["harness.py", "--repository", str(repo), "--model", "fixture", "--plain"]
+            attempts = []
+
+            def implement(agent, workspace, initial, project, ticket, *, resume, save_checkpoint):
+                attempts.append(initial)
+                self.assertIsNone(resume)
+                if len(attempts) == 1:
+                    save_checkpoint({"stage": "coder", "head": initial, "approvedImplementationFiles": [filename]})
+                    raise ValueError("first run interrupted")
+                self.assertEqual(workspace.project_files, [filename])
+                return initial
+
+            with patch("sys.argv", cmdline), patch("harness.propose_execution", return_value=PLAN), patch(
+                "harness.implementation", side_effect=implement
+            ), patch("builtins.input", side_effect=[
+                f"/approve {key}", "", "/quit",
+                f"/approve {key}", f"/restart {key}", "n", f"/restart {key}", "y", "", "/quit",
+            ]), contextlib.redirect_stdout(io.StringIO()) as output:
+                harness.main()
+                saved = json.loads(state.read_text())
+                saved["workflowCheckpoints"][key]["workflow"]["head"] = "9" * 40
+                state.write_text(json.dumps(saved), encoding="utf-8")
+                harness.main()
+            self.assertIn("is unavailable locally", output.getvalue())
+            self.assertEqual(attempts, [attempts[0]] * 2)
+            result = json.loads(state.read_text())
+            self.assertIn(key, result["approved"])
+            self.assertNotIn(key, result["workflowCheckpoints"])
+
     def test_operator_can_preapprove_one_file_for_an_unstarted_ticket(self):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory).resolve()
