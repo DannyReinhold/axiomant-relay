@@ -1057,6 +1057,11 @@ def legacy_recovery_stage(workflow):
         (escalation.get("verificationGate") or workflow.get("redGate") or {}).get("log", "")
     ):
         return "test-gate"
+    findings = escalation["findings"].lower()
+    if (escalation["source"] == "test-reviewer" and workflow.get("redGate")
+            and not workflow.get("dependencyReviewRetried") and "package.json" in findings
+            and "network disabled" in findings and "dependency" in findings):
+        return "test-reviewer"
     if workflow.get("plannerRecoveryUsed"):
         return None
     if escalation["findings"].startswith("Test repair budget exhausted."):
@@ -1085,6 +1090,14 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
     context = {"ticket": ticket, "project": project.get("brief", ""), "moduleKnowledge": owner.get("knowledge", ""),
                "architecture": project.get("architecture"), "codingRules": project.get("codingRules"),
                "verification": {**verification, "preflight": preflight["status"]}}
+
+    context["dependencyPreparation"] = {
+        "npmDownloadsPreapproved": getattr(workspace, "project_npm_download", False) is True,
+        "policy": "Tests run offline. The harness prepares npm dependencies from the current package.json and "
+                  "lockfile before verification, using the cache or an approved download. Changes to implementation "
+                  "dependencies belong to the coder. Judge the red test suite on its actual failure and coverage. "
+                  "A dependency that the coder still needs to declare is not itself a reason to reject a valid red.",
+    }
 
     def verify():
         try:
@@ -1340,7 +1353,12 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             agent.event("harness", "permissions.implementation_file", {**run_info, "path": filename})
     if resume:
         workspace.git("reset", "--hard", state["head"])
-        if legacy_recovery_stage(state) == "test-gate":
+        recovery = legacy_recovery_stage(state)
+        if recovery == "test-reviewer":
+            state.update(stage="test-reviewer", dependencyReviewRetried=True, plannerRecoveryUsed=False)
+            if save_checkpoint:
+                save_checkpoint(state.copy())
+        if recovery == "test-gate":
             state.update(stage="test-gate", plannerRecoveryUsed=False, operatorResponse=None)
             state.pop("plannerRecoveryDecision", None)
             state.pop("redGate", None)
@@ -1464,7 +1482,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         recovery_context["operatorPolicy"] = (
             "Resolve technical choices within existing permissions yourself. For a required extra file use "
             "request_write_path. For a business decision use ask_operator with a recommended option and consequences. "
-            "Do not ask the operator to debug infrastructure or to repeat the same failed command."
+            "Do not ask the operator to debug infrastructure or to repeat the same failed command. "
+            "Call the appropriate tool. Writing JSON in the response does not record a decision."
         )
         if environment_blocked:
             recovery_context["verifierStatus"] = (
@@ -2015,7 +2034,9 @@ def run_project(args, repository, parser):
                 checkpoint = saved["workflow"]
                 next_stage = checkpoint["stage"]
                 if legacy_recovery_stage(checkpoint):
-                    next_stage = "test-gate" if legacy_recovery_stage(checkpoint) == "test-gate" else "planner-recovery"
+                    next_stage = legacy_recovery_stage(checkpoint)
+                    if next_stage not in ("test-gate", "test-reviewer"):
+                        next_stage = "planner-recovery"
                 detail.update(nextStage=next_stage, checkpoint=checkpoint["head"])
                 if status == "draft":
                     detail["status"] = {"operator-decision": "awaiting operator",
@@ -2073,7 +2094,7 @@ def run_project(args, repository, parser):
             progress = saved["workflow"] if same_checkpoint else None
             environment_pause = progress if progress and progress["stage"] == "verification-blocked" else None
             approved_verifier = identity.get("verification")
-            if progress and legacy_recovery_stage(progress) == "test-gate" and not args.image:
+            if progress and legacy_recovery_stage(progress) in ("test-gate", "test-reviewer") and not args.image:
                 return validated_execution_plan(
                     {**identity["project"]["owners"][ticket["owner"]], "image": approved_verifier["image"],
                      "verificationCommand": approved_verifier["command"]}, ticket, workflow=args.workflow,
