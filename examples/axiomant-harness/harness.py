@@ -62,6 +62,9 @@ CHAT_HELP = [
         ("/model add NAME MODEL ENDPOINT [KEY_ENV]", "Save an OpenAI-compatible provider and model"),
         ("/model use NAME|startup", "Select the default model for this project"),
         ("/role [ROLE NAME|default]", "Inspect or change the model assigned to a role"),
+        ("/permissions", "Show project permissions for dependency downloads and exact implementation files"),
+        ("/permissions npm-download allow|ask", "Allow networked npm dependency preparation or ask each time"),
+        ("/permissions file add|remove FILE", "Preapprove or revoke an exact implementation file for project tickets"),
         ("/settings [set KEY VALUE]", "Inspect or save project defaults"),
         ("/thinking LEVEL", "Set thinking effort for this session"),
     ]),
@@ -102,8 +105,12 @@ def command(args, *, data=None, timeout=30):
     ).stdout
 
 
+def native_loader_failed(log):
+    return "failed to map segment from shared object" in log or "ERR_DLOPEN_FAILED" in log
+
+
 def dependency_setup_failed(log):
-    return bool(re.search(r"(?im)^npm (?:err!|error) code (?:EAI_AGAIN|ENETUNREACH|ENOTFOUND|ENOTCACHED)\b", log))
+    return native_loader_failed(log) or bool(re.search(r"(?im)^npm (?:err!|error) code (?:EAI_AGAIN|ENETUNREACH|ENOTFOUND|ENOTCACHED)\b", log))
 
 
 def verifier_blocker_message(evidence):
@@ -162,6 +169,8 @@ class Workspace:
         self.image = image
         self.verification = verification
         self.allow_npm_download = False
+        self.project_npm_download = False
+        self.project_files = []
 
     def git(self, *args, data=None):
         return command(["git", "-C", str(self.path), *args], data=data)
@@ -197,7 +206,7 @@ class Workspace:
         manifest = self.path / "package.json"
         if not manifest.is_file() or manifest.is_symlink() or not npm_verifier(self.verification):
             return None
-        download = self.allow_npm_download
+        download = self.allow_npm_download or self.project_npm_download
         self.allow_npm_download = False
         if not self.image or not IMAGE_REFERENCE.fullmatch(self.image):
             raise VerificationEnvironmentError("npm provisioning requires a valid base image")
@@ -290,11 +299,13 @@ class Workspace:
     def run_verifier_container(self, script, command_args, *, mount_workspace=False, image_override=None):
         if not self.image:
             raise VerificationEnvironmentError("Configure a trusted verification image with --image")
+        # npm launchers and native modules need executable mappings in the disposable project copy.
+        temporary_mount = "/tmp:rw,exec,nosuid,nodev" if mount_workspace else "/tmp:rw"
         user = f"{os.getuid()}:{os.getgid()}" if hasattr(os, "getuid") else "65532:65532"
         args = [
             "docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "--user", user,
-            "--pids-limit", "256", "--memory", "4g", "--read-only", "--tmpfs", "/tmp:rw",
+            "--pids-limit", "256", "--memory", "4g", "--read-only", "--tmpfs", temporary_mount,
             "--env", "HOME=/tmp", "--workdir", "/tmp", "--entrypoint", "/bin/sh",
         ]
         if mount_workspace:
@@ -313,6 +324,8 @@ class Workspace:
                 reason = f"'{command_args[0]}' is unavailable in {self.image}"
             elif mount_workspace and run.returncode == 127:
                 reason = f"The verification command or a command it invokes is unavailable in {self.image}"
+            elif native_loader_failed(log):
+                reason = f"Native dependency loading failed in {self.image}"
             elif dependency_setup_failed(log):
                 reason = f"Offline verification dependencies are unavailable in {self.image}"
             else:
@@ -1037,9 +1050,15 @@ def recovery_stage(source):
 
 def legacy_recovery_stage(workflow):
     """Route previously paused checkpoints that the recovery Planner has not reviewed."""
-    if workflow["stage"] != "planner-escalation" or workflow.get("plannerRecoveryUsed"):
+    if workflow["stage"] != "planner-escalation":
         return None
     escalation = workflow["escalation"]
+    if escalation["source"] == "test-reviewer" and native_loader_failed(
+        (escalation.get("verificationGate") or workflow.get("redGate") or {}).get("log", "")
+    ):
+        return "test-gate"
+    if workflow.get("plannerRecoveryUsed"):
+        return None
     if escalation["findings"].startswith("Test repair budget exhausted."):
         return ("test-engineer" if escalation["source"] in ("test-gate", "test-reviewer")
                 else "test-repair")
@@ -1310,8 +1329,22 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                        "testAttempts": 0, "coderAttempts": 0, "feedback": ""}
     implementation_paths = [*owner.get("implementation", []),
                             *(ExactWritePath(path) for path in state.get("approvedImplementationFiles", []))]
+    if isinstance(workspace, Workspace):
+        for filename in workspace.project_files:
+            try:
+                validate_additional_write_path(filename, ticket["owner"], project["owners"],
+                                               state.get("approvedImplementationFiles", []))
+            except ValueError:
+                continue
+            implementation_paths.append(ExactWritePath(filename))
+            agent.event("harness", "permissions.implementation_file", {**run_info, "path": filename})
     if resume:
         workspace.git("reset", "--hard", state["head"])
+        if legacy_recovery_stage(state) == "test-gate":
+            state.update(stage="test-gate", plannerRecoveryUsed=False, operatorResponse=None)
+            state.pop("plannerRecoveryDecision", None)
+            state.pop("redGate", None)
+            agent.event("verification", "invalid_red_discarded", {**run_info, "commit": state["head"]})
         if state["stage"] in ("test-engineer", "test-reviewer") and dependency_setup_failed(
             state.get("redGate", {}).get("log", "")
         ):
@@ -1398,6 +1431,10 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             raise PlannerEscalation(choice["question"])
 
         response = state.get("operatorResponse") or {}
+        if environment_blocked and (native_loader_failed(escalation["findings"]) or
+                                    (can_prepare_npm and workspace.project_npm_download is True)):
+            advance("verification-blocked")
+            raise PlannerEscalation(escalation["findings"])
         if can_prepare_npm and response.get("action") != "prepare_npm_dependencies":
             pause_for_choice(npm_download_choice(escalation["findings"]))
 
@@ -1424,6 +1461,11 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                             "operatorResponse": state.get("operatorResponse"),
                             "codeFindings": escalation.get("codeFindings"),
                             "verificationGate": gate_context(evidence, tools) if isinstance(evidence, dict) else evidence}
+        recovery_context["operatorPolicy"] = (
+            "Resolve technical choices within existing permissions yourself. For a required extra file use "
+            "request_write_path. For a business decision use ask_operator with a recommended option and consequences. "
+            "Do not ask the operator to debug infrastructure or to repeat the same failed command."
+        )
         if environment_blocked:
             recovery_context["verifierStatus"] = (
                 "The saved verification attempt failed before tests ran. Explain with the recorded evidence only. "
@@ -1838,7 +1880,34 @@ def run_project(args, repository, parser):
         pending.replace(settings_file)
 
     def model_settings(command_name, arguments):
-        if command_name == "/model":
+        if command_name == "/permissions":
+            permissions = settings.setdefault("permissions", {})
+            files = permissions.get("files", [])
+            if not arguments:
+                agent.terminal.sections("Project permissions", [
+                    ("Dependency preparation", [
+                        ("npm-download", permissions.get("npm-download", "ask")),
+                        ("Network", "Package names and versions may reach npm and package URLs. Tests run offline."),
+                    ]),
+                    ("Implementation", [("Exact files", ", ".join(files) or "None")]),
+                ])
+                return
+            if len(arguments) == 2 and arguments[0] == "npm-download" and arguments[1] in ("allow", "ask"):
+                permissions["npm-download"] = arguments[1]
+            elif len(arguments) >= 3 and arguments[0] == "file" and arguments[1] in ("add", "remove"):
+                filename = validate_write_path(" ".join(arguments[2:]))
+                if filename == "PATH":
+                    raise ValueError("Provide a concrete filename.")
+                allowed = set(files)
+                if arguments[1] == "add":
+                    allowed.add(filename)
+                else:
+                    allowed.discard(filename)
+                permissions["files"] = sorted(allowed)
+            else:
+                raise ValueError("Use /permissions npm-download allow|ask or /permissions file add|remove FILE.")
+            agent.event("operator", "permissions.changed", permissions.copy())
+        elif command_name == "/model":
             if not arguments:
                 rows = [("Default", agent.default_profile or "startup"),
                         ("Startup model", agent.model or "Not configured")]
@@ -1946,7 +2015,7 @@ def run_project(args, repository, parser):
                 checkpoint = saved["workflow"]
                 next_stage = checkpoint["stage"]
                 if legacy_recovery_stage(checkpoint):
-                    next_stage = "planner-recovery"
+                    next_stage = "test-gate" if legacy_recovery_stage(checkpoint) == "test-gate" else "planner-recovery"
                 detail.update(nextStage=next_stage, checkpoint=checkpoint["head"])
                 if status == "draft":
                     detail["status"] = {"operator-decision": "awaiting operator",
@@ -1997,13 +2066,21 @@ def run_project(args, repository, parser):
             cached = execution_plans.get(key)
             saved = workflow_checkpoints.get(key)
             identity = saved["identity"] if saved else {}
-            environment_pause = saved["workflow"] if saved and (
-                identity["ticket"] == ticket and identity["base"] == base and identity["repository"] == str(repository)
-                and identity.get("workflow", "classic") == args.workflow
-                and saved["workflow"]["stage"] == "verification-blocked"
-            ) else None
-            approved_verifier = identity["verification"] if environment_pause else None
-            if environment_pause and (reuse_approved or args.image or (
+            same_checkpoint = (
+                saved and identity["ticket"] == ticket and identity["base"] == base
+                and identity["repository"] == str(repository) and identity.get("workflow", "classic") == args.workflow
+            )
+            progress = saved["workflow"] if same_checkpoint else None
+            environment_pause = progress if progress and progress["stage"] == "verification-blocked" else None
+            approved_verifier = identity.get("verification")
+            if progress and legacy_recovery_stage(progress) == "test-gate" and not args.image:
+                return validated_execution_plan(
+                    {**identity["project"]["owners"][ticket["owner"]], "image": approved_verifier["image"],
+                     "verificationCommand": approved_verifier["command"]}, ticket, workflow=args.workflow,
+                )
+            if environment_pause and (reuse_approved or args.image or native_loader_failed(
+                environment_pause["escalation"]["findings"]
+            ) or (
                 (workspace.path / "package.json").is_file() and npm_verifier(approved_verifier["command"])
             )):
                 approved_paths = identity["project"]["owners"][ticket["owner"]]
@@ -2062,7 +2139,17 @@ def run_project(args, repository, parser):
             nonlocal base
             detail = ticket_execution_status().get(ticket["id"], {})
             if detail.get("nextStage") == "operator-decision":
-                raise PlannerEscalation(detail["operatorDecision"]["question"])
+                choice = detail["operatorDecision"]
+                if (choice.get("action") == "prepare_npm_dependencies"
+                        and settings.get("permissions", {}).get("npm-download") == "allow"):
+                    workflow_checkpoints[ticket["id"]]["workflow"].update(stage="verification-blocked", operatorResponse=None)
+                    save_state()
+                elif (choice.get("action") == "grant_write_path"
+                      and choice.get("writePath") in settings.get("permissions", {}).get("files", [])):
+                    allow_path(ticket["id"], choice["writePath"], confirmed=True)
+                    return
+                else:
+                    raise PlannerEscalation(choice["question"])
             if ticket["id"] in pending_escalations():
                 raise PlannerEscalation(pending_escalations()[ticket["id"]]["findings"])
             current_project = project
@@ -2075,7 +2162,13 @@ def run_project(args, repository, parser):
                 current_workspace = Workspace(path, proposal["image"], proposal["verificationCommand"])
             elif not args.image:
                 raise ValueError("Configure a trusted verification image with --image")
+            permissions = settings.get("permissions", {})
+            current_workspace.project_npm_download = permissions.get("npm-download") == "allow"
             current_workspace.allow_npm_download = allow_npm_download
+            current_workspace.project_files = permissions.get("files", [])
+            if current_workspace.project_npm_download and npm_verifier(current_workspace.verification):
+                agent.terminal.status("Project permission", "npm dependency downloads allowed. Tests run offline.")
+                agent.event("harness", "permissions.npm_download", {"ticket": ticket["id"]})
             if ticket.get("owner") not in current_project["owners"]:
                 raise ValueError("Ticket owner is missing from the project configuration")
             workspace.git("reset", "--hard", base)
@@ -2356,7 +2449,7 @@ def run_project(args, repository, parser):
             if line.startswith("/"):
                 action, *arguments = line.split()
                 commands_with_id = {"/approve", "/show"}
-                commands_with_argument = commands_with_id | {"/thinking", "/apply", "/project", "/allow-path", "/model", "/role", "/settings"}
+                commands_with_argument = commands_with_id | {"/thinking", "/apply", "/project", "/allow-path", "/model", "/role", "/settings", "/permissions"}
                 commands_without_arguments = {"/help", "/tickets", "/drafts", "/status", "/retry", "/quit"}
                 if action not in commands_with_argument | commands_without_arguments:
                     agent.terminal.status("Unknown command", "Use /help to see available commands.", style="yellow")
@@ -2367,7 +2460,7 @@ def run_project(args, repository, parser):
                 if action in commands_without_arguments and arguments:
                     print(f"Usage: {action}")
                     continue
-                if action in ("/model", "/role", "/settings"):
+                if action in ("/model", "/role", "/settings", "/permissions"):
                     try:
                         model_settings(action, arguments)
                     except (ValueError, OSError) as error:
