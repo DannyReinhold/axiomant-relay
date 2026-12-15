@@ -101,6 +101,10 @@ def command(args, *, data=None, timeout=30):
     ).stdout
 
 
+def dependency_setup_failed(log):
+    return bool(re.search(r"(?im)^npm (?:err!|error) code (?:EAI_AGAIN|ENETUNREACH|ENOTFOUND|ENOTCACHED)\b", log))
+
+
 class VerificationEnvironmentError(RuntimeError):
     """The verifier could not run in the approved environment."""
 
@@ -175,12 +179,14 @@ class Workspace:
         except subprocess.TimeoutExpired as error:
             raise VerificationEnvironmentError(f"Verification timed out in {self.image} after 180s") from error
         log = (run.stdout + run.stderr)[-MAX_TEXT:]
-        if run.returncode in (125, 126, 127) or (not mount_workspace and run.returncode != 0):
+        if run.returncode in (125, 126, 127) or (run.returncode and (not mount_workspace or dependency_setup_failed(log))):
             if not mount_workspace and "relay-verifier-missing" in run.stderr.splitlines():
                 log = log.replace("relay-verifier-missing", "").strip()
                 reason = f"'{command_args[0]}' is unavailable in {self.image}"
             elif mount_workspace and run.returncode == 127:
                 reason = f"The verification command or a command it invokes is unavailable in {self.image}"
+            elif dependency_setup_failed(log):
+                reason = f"Offline verification dependencies are unavailable in {self.image}"
             else:
                 reason = f"Could not run verification in {self.image} (exit {run.returncode})"
             details = log.strip()[-1000:]
@@ -916,6 +922,16 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                      "path", "text"),
                 lambda path, text: workspace.append_test(path, text, base, allowed, forbidden),
             )
+            def submit_verification_blocker(evidence):
+                if not isinstance(evidence, str) or not evidence.strip() or len(evidence) > 1600:
+                    raise ValueError("Provide the verification setup error and evidence in at most 1600 characters")
+                handoff["setupBlocker"] = evidence.strip()
+                return "Verification blocker recorded; the Harness will check the saved tests"
+
+            tools["submit_verification_blocker"] = (
+                tool("submit_verification_blocker", "Submit the current tests with a toolchain or dependency blocker, "
+                     "even if the test files needed no changes.", "evidence"), submit_verification_blocker,
+            )
         tools["verify"] = (tool("verify", "Run the exact verification command from context.verification in the approved image"), verify)
         tools["submit_work"] = (tool("submit_work", "Finish this role with a concise handoff", "summary"), submit_work)
         can_object = (role == "coder" and not direct and isinstance(feedback, dict)
@@ -994,12 +1010,15 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             run_options["on_call_limit"] = assess_progress
         elif role == "test-engineer":
             run_options["on_call_limit"] = check_test_progress
+            run_options["stop_after"] = ("submit_work", "submit_verification_blocker")
         report = agent.run(role, role_context, tools, **run_options)
-        report = handoff.get("summary", report)
+        report = handoff.get("setupBlocker", handoff.get("summary", report))
         workspace.gate(base, allowed, forbidden)
         changes = workspace.changes(base)
         objection = handoff.get("objection")
         if not any(changes):
+            if "setupBlocker" in handoff:
+                return base, report, None
             if objection:
                 return base, report, objection
             if allow_unchanged and "summary" in handoff:
@@ -1078,7 +1097,12 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
 
     def run_gate(stage, commit, attempt=None, *, expect_red=False):
         agent.terminal.status("Verification gate", f"Running approved checks after {stage}")
-        result = verify()
+        try:
+            result = verify()
+        except VerificationEnvironmentError as error:
+            escalate("verification-environment", str(error), {"environmentError": str(error)},
+                     retry_stage=state["stage"])
+            return None
         red = result["exitCode"] != 0
         passed = red == expect_red
         message = ("Expected red result" if red else "Tests passed before implementation; expected red") if expect_red else (
@@ -1110,6 +1134,10 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                             *(ExactWritePath(path) for path in state.get("approvedImplementationFiles", []))]
     if resume:
         workspace.git("reset", "--hard", state["head"])
+        if state["stage"] in ("test-engineer", "test-reviewer") and dependency_setup_failed(
+            state.get("redGate", {}).get("log", "")
+        ):
+            state.update(stage="test-gate")
         agent.terminal.status("Checkpoint", f"Resuming at {state['stage']}")
 
     def advance(stage, **updates):
@@ -1181,7 +1209,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         escalation = state["escalation"]
         stage = state["recoveryStage"]
         role = "test-engineer" if stage in ("test-engineer", "test-repair") else stage
-        destinations = {} if state.get("plannerRecoveryUsed") else {role: stage}
+        environment_blocked = escalation["source"] == "verification-environment"
+        destinations = {} if environment_blocked or state.get("plannerRecoveryUsed") else {role: stage}
         if "coder" in destinations and not direct and owner.get("tests"):
             destinations["test-engineer"] = "test-repair"
         verdict = {}
@@ -1230,6 +1259,9 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         agent.event("planner-recovery", "workflow.recovery_decided", event)
         state.update(plannerRecoveryUsed=True, plannerRecoveryDecision=verdict)
         if verdict["decision"] == "operator":
+            if environment_blocked:
+                advance("verification-blocked", escalation={**escalation, "operatorQuestion": verdict["guidance"]})
+                raise PlannerEscalation(verdict["guidance"])
             pause_for_operator(escalation, verdict["guidance"])
         agent.terminal.result("Planner", f"RETRY {verdict['decision'].upper()}", verdict["guidance"],
                               accent="yellow", markdown=True)
@@ -1255,11 +1287,15 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             recover()
         elif stage == "operator-decision":
             raise PlannerEscalation(state["operatorDecision"]["question"])
+        elif stage == "verification-blocked":
+            advance(state["recoveryStage"])
         elif stage == "bootstrap":
             commit, _, _ = write("bootstrap", head, implementation_paths, (), state["feedback"])
             advance("bootstrap-gate", head=commit)
         elif stage == "bootstrap-gate":
             result = run_gate("bootstrap", head)
+            if result is None:
+                continue
             if result["exitCode"] != 0:
                 escalate(stage, "Bootstrap verification failed.", result)
             else:
@@ -1270,6 +1306,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                     testAttempts=state["testAttempts"] + 1)
         elif stage == "test-gate" or (stage == "test-reviewer" and "redGate" not in state):
             result = run_gate("test-engineer", head, state["testAttempts"], expect_red=True)
+            if result is None:
+                continue
             if result["exitCode"] != 0:
                 advance("test-reviewer", redGate=result)
             else:
@@ -1318,6 +1356,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             result = evidence["verificationGate"]
             if evidence["gateCommit"] != head:
                 result = run_gate("test-objection", head)
+                if result is None:
+                    continue
                 if result["exitCode"] == 0:
                     advance("reviewer", gate=result)
                     continue
@@ -1336,6 +1376,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                     testWorkBase=None, testAttempts=state["testAttempts"] + 1)
         elif stage == "test-repair-gate":
             result = run_gate("test-repair", head, state["testAttempts"])
+            if result is None:
+                continue
             advance("test-repair-review", gate=result)
         elif stage == "test-repair-review":
             result = state["gate"]
@@ -1357,6 +1399,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 escalate(stage, verdict["findings"], result)
         elif stage == "coder-gate":
             result = run_gate("coder", head, state["coderAttempts"])
+            if result is None:
+                continue
             if result["exitCode"] == 0:
                 advance("complete" if direct else "reviewer", gate=result)
             else:
@@ -1681,9 +1725,12 @@ def run_project(args, repository, parser):
                     next_stage = "planner-recovery"
                 detail.update(nextStage=next_stage, checkpoint=checkpoint["head"])
                 if status == "draft":
-                    detail["status"] = "awaiting operator" if next_stage == "operator-decision" else "resume available"
+                    detail["status"] = {"operator-decision": "awaiting operator",
+                                        "verification-blocked": "verification blocked"}.get(next_stage, "resume available")
                 if next_stage == "operator-decision":
                     detail["operatorDecision"] = checkpoint["operatorDecision"]
+                if next_stage == "verification-blocked":
+                    detail["lastError"] = checkpoint["escalation"]["findings"]
                 if checkpoint.get("feedback"):
                     feedback = checkpoint["feedback"]
                     detail["feedback"] = gate_context(feedback, {}) if isinstance(feedback, dict) else feedback
@@ -1724,8 +1771,16 @@ def run_project(args, repository, parser):
         def select_execution(ticket, *, reuse_approved=False):
             key = ticket["id"]
             cached = execution_plans.get(key)
+            saved = workflow_checkpoints.get(key)
+            identity = saved["identity"] if saved else {}
+            environment_pause = saved["workflow"] if saved and (
+                identity["ticket"] == ticket and identity["base"] == base and identity["repository"] == str(repository)
+                and identity.get("workflow", "classic") == args.workflow
+                and saved["workflow"]["stage"] == "verification-blocked"
+            ) else None
             if (cached and cached.get("ticket") == ticket and cached.get("base") == base
-                    and cached.get("workflow", "classic") == args.workflow and not cached.get("verificationFailure")):
+                    and cached.get("workflow", "classic") == args.workflow and not cached.get("verificationFailure")
+                    and not environment_pause):
                 proposal = validated_execution_plan(cached["settings"], ticket, args.image, workflow=args.workflow)
                 if reuse_approved:
                     return proposal
@@ -1735,9 +1790,16 @@ def run_project(args, repository, parser):
                 earlier = next((entry["settings"] for entry in reversed(list(execution_plans.values()))
                                 if entry["ticket"].get("owner") == ticket["owner"]
                                 and entry.get("workflow", "classic") == args.workflow), None)
-                failure = cached.get("verificationFailure") if cached else None
+                failure = (environment_pause["escalation"]["findings"] if environment_pause
+                           else (cached.get("verificationFailure") if cached else None))
+                if environment_pause and cached:
+                    earlier = cached["settings"]
                 options = {"workflow": args.workflow} if args.workflow != "classic" else {}
                 proposal = propose_execution(agent, workspace, base, ticket, args.image, earlier, failure, **options)
+            if environment_pause:
+                prior_owner = saved["identity"]["project"]["owners"][ticket["owner"]]
+                if any(proposal[field] != prior_owner[field] for field in ("implementation", "tests")):
+                    raise ValueError("A verifier replacement must keep the approved implementation and test paths.")
             agent.terminal.sections(f"Execution proposal · {key}", [
                 ("Write access", [("Implementation", "\n".join(proposal["implementation"])),
                                   ("Tests", ("Existing checks are read-only" if args.workflow == "direct" else
@@ -1783,14 +1845,18 @@ def run_project(args, repository, parser):
             saved = workflow_checkpoints.get(key)
             resume = None
             if saved:
-                if saved["identity"] == identity:
+                recovering_verifier = saved["workflow"]["stage"] == "verification-blocked"
+                compatible = saved["identity"] == identity or (
+                    recovering_verifier and {**saved["identity"], "verification": identity["verification"]} == identity
+                )
+                if compatible:
                     try:
                         workspace.git("fetch", "--no-tags", "--", str(repository), saved["ref"])
                         if workspace.git("rev-parse", "FETCH_HEAD").strip() == saved["workflow"]["head"]:
                             resume = saved["workflow"]
                     except subprocess.CalledProcessError:
                         agent.terminal.status("Checkpoint", "Saved Git reference unavailable.", style="yellow")
-                if resume is None and (scope_confirmed or saved["workflow"].get("approvedImplementationFiles")):
+                if resume is None and (recovering_verifier or scope_confirmed or saved["workflow"].get("approvedImplementationFiles")):
                     raise ValueError("The checkpoint with the extra file approval cannot be reused under these settings.")
                 if resume is None:
                     workflow_checkpoints.pop(key)
@@ -2159,7 +2225,13 @@ def run_project(args, repository, parser):
                             )
                         except PlannerEscalation as error:
                             workspace.git("reset", "--hard", base)
-                            waiting = ticket_execution_status().get(key, {}).get("status") == "awaiting operator"
+                            status = ticket_execution_status().get(key, {}).get("status")
+                            if status == "verification blocked":
+                                agent.terminal.result(f"Ticket {key}", "VERIFICATION BLOCKED",
+                                                      f"{error}\n\nUse /approve {key} to retry with a corrected verifier.",
+                                                      accent="yellow", markdown=True)
+                                continue
+                            waiting = status == "awaiting operator"
                             agent.terminal.result(f"Ticket {key}", "AWAITING OPERATOR" if waiting else "ESCALATED TO PLANNER",
                                                   str(error) if waiting else (
                                                       f"{error}\n\nIf a required file needs write access, use /allow-path {key} PATH. "
