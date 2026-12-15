@@ -46,6 +46,13 @@ class VerificationTest(unittest.TestCase):
                                                    "command": ["node", "--test", "tests/game.test.js"],
                                                    "network": "disabled"})
 
+    def test_npx_registry_failure_is_an_offline_setup_error(self):
+        result = subprocess.CompletedProcess([], 1, stdout="",
+                                             stderr="npm error code EAI_AGAIN\nnpm error getaddrinfo registry.npmjs.org")
+        with patch("harness.subprocess.run", return_value=result):
+            with self.assertRaisesRegex(VerificationEnvironmentError, "Offline verification dependencies"):
+                self.workspace.verify()
+
     def test_ordinary_red_test_is_returned_to_agent(self):
         result = subprocess.CompletedProcess([], 1, stdout="assertion failed", stderr="")
         with patch("harness.subprocess.run", return_value=result) as run:
@@ -95,6 +102,35 @@ class CoderGateTest(unittest.TestCase):
         return implementation(self.agent, self.workspace, "base",
                               {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}},
                               {"id": "TICKET-1", "owner": "game"}, save_checkpoint=save_checkpoint)
+
+    def test_test_engineer_can_submit_setup_blocker_without_changes(self):
+        head = "existing-tests"
+        self.workspace.changes.return_value = [""]
+        self.workspace.verify.side_effect = VerificationEnvironmentError("Vitest is missing offline")
+        initial = {"stage": "test-engineer", "head": head, "testAttempts": 1, "coderAttempts": 0,
+                   "feedback": "Investigate the failed test command."}
+        saved = []
+
+        def run(role, context, tools, **options):
+            if role == "test-engineer":
+                self.assertIn("submit_verification_blocker", options["stop_after"])
+                tools["submit_verification_blocker"][1](evidence="npx vitest cannot download offline")
+            else:
+                self.assertEqual(role, "planner-recovery")
+                self.assertEqual(context["commit"], head)
+                self.assertEqual(context["availableRoles"], [])
+                self.assertIn("Vitest is missing offline", context["verificationGate"]["environmentError"])
+                tools["submit_recovery"][1](decision="operator", guidance="Use an image with Vitest installed.")
+
+        self.agent.run.side_effect = run
+        with self.assertRaisesRegex(PlannerEscalation, "image with Vitest"):
+            implementation(self.agent, self.workspace, "base",
+                           {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}},
+                           {"id": "TICKET-1", "owner": "game"}, resume=initial, save_checkpoint=saved.append)
+        self.assertEqual(saved[-1]["stage"], "verification-blocked")
+        self.assertEqual(saved[-1]["recoveryStage"], "test-gate")
+        self.assertEqual(saved[-1]["head"], head)
+        self.assertEqual([call.args[0] for call in self.agent.run.call_args_list], ["test-engineer", "planner-recovery"])
 
     def test_unchanged_coder_handoff_keeps_commit_and_routes_to_review(self):
         for red in (False, True):
