@@ -1640,6 +1640,8 @@ def main():
     except (OSError, subprocess.SubprocessError) as error:
         parser.error(f"Cannot open or initialize project repository: {error}")
 
+    if args.ticket is None:
+        Terminal(plain=args.plain).welcome()
     sessions = {repository: args}
     try:
         while repository is not None:
