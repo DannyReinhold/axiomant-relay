@@ -166,6 +166,10 @@ def npm_cache_directory():
     return cache.resolve() if cache.is_dir() else None
 
 
+class WritePathDenied(ValueError):
+    """A proposed change falls outside the current role's write scope."""
+
+
 class Workspace:
     def __init__(self, path, image, verification):
         self.path = path
@@ -367,7 +371,7 @@ class Workspace:
                 or any(part.casefold() in ("", ".", "..", ".git") for part in path.split("/"))):
             raise ValueError("Provide a simple repository-relative file path")
         if not matches(path, allowed) or matches(path, forbidden):
-            raise ValueError(f"Path gate denied {path}")
+            raise WritePathDenied(f"Path gate denied {path}")
         if any(not isinstance(value, str) or "\x00" in value or "\r" in value for value in (old_text, new_text)):
             raise ValueError("Provide plain text with LF line endings")
         staged = self.git("ls-files", "--stage", "--", path)
@@ -413,7 +417,7 @@ class Workspace:
     def gate(self, base, allowed, forbidden):
         for path in filter(None, self.changes(base)):
             if not matches(path, allowed) or matches(path, forbidden):
-                raise ValueError(f"Path gate denied {path}")
+                raise WritePathDenied(f"Path gate denied {path}")
         for line in self.git("diff", "--cached", "--raw", "--no-renames", base).splitlines():
             if line.startswith(":") and line.split()[1] in {"120000", "160000"}:
                 raise ValueError("Path gate denies new or changed symbolic links and submodules")
@@ -861,6 +865,13 @@ class Agent:
                     output = active_tools[name][1](**arguments)
                 except (KeyError, TypeError, ValueError, OSError, ModelError, subprocess.SubprocessError) as error:
                     output = {"error": str(error)}
+                    if role == "test-engineer" and isinstance(error, WritePathDenied):
+                        output["nextAction"] = (
+                            "Write only tests and fixtures within allowedPaths. Missing product code is expected "
+                            "in the red phase. The Coder owns it; do not try another product path or implement "
+                            "the product in a test file. Test the public contract from the ticket. If that "
+                            "contract is unspecified, report the specific missing decision in your handoff."
+                        )
                     failed = True
                 duration = round(time.monotonic() - tool_started, 3)
                 self.event(role, "tool.result", {"name": name, "toolCallId": tool_id, "result": output,
