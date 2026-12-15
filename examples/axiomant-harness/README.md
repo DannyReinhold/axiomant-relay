@@ -417,3 +417,32 @@ Each project resumes its own drafts, history, checkpoints and results
 from its Git directory. At startup, the current directory selects the
 project unless `--repository` is set. Startup overrides such as `--out`
 and `--project` belong to the initial project for that invocation.
+
+### Project defaults and role models
+
+Use `/settings` to see effective values and the settings file location.
+For example, `/settings set thinking low` or
+`/settings set response-reserve 32768` saves a default for the current
+project. Other numeric settings are `context-window`, `timeout` in seconds
+and `reasoning-budget` (use `-1` to omit the reasoning budget).
+`/thinking LEVEL` is a temporary session override.
+
+The default settings file is `.git/axiomant-harness/settings.json` or
+`settings.json` under an explicit `--out`. Ticket history and checkpoints
+remain in `state.json` in the same directory.
+
+With no model profile selected, all roles use the startup model and the
+`RELAY_MODEL_ENDPOINT` and optional `RELAY_MODEL_KEY` environment variables.
+To configure a different model for a role:
+
+```text
+/model add remote-review model-id https://provider.example/v1/chat/completions REVIEW_API_KEY
+/role reviewer remote-review
+```
+
+Profiles use the OpenAI-compatible Chat Completions API. The final optional
+argument names an environment variable that holds the API key. Set the key
+in the environment before launching the Harness. The settings file and trace
+contain no API key values. Use `/model use NAME` to change the default for
+unassigned roles, `/model use startup` to restore the CLI settings as default,
+and `/role reviewer default` to remove a particular role assignment.
