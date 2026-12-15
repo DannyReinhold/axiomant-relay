@@ -54,7 +54,7 @@ CHAT_HELP = [
         ("/tickets", "List titles, owners and dependencies"),
         ("/show ID", "View the complete ticket"),
         ("/drafts", "View all drafts as JSON"),
-        ("/allow-path ID PATH", "Approve one additional implementation file for a paused ticket"),
+        ("/allow-path ID PATH", "Approve one additional implementation file for a ticket"),
         ("/approve ID", "Review execution settings and run an eligible draft"),
         ("/apply [ID]", "Bring the latest saved ticket files into the project working tree"),
     ]),
@@ -2350,7 +2350,9 @@ def run_project(args, repository, parser):
             permissions = settings.get("permissions", {})
             current_workspace.project_npm_download = permissions.get("npm-download") == "allow"
             current_workspace.allow_npm_download = allow_npm_download
-            current_workspace.project_files = permissions.get("files", [])
+            current_workspace.project_files = list(dict.fromkeys([
+                *permissions.get("files", []), *permissions.get("ticketFiles", {}).get(ticket["id"], []),
+            ]))
             if current_workspace.project_npm_download and npm_verifier(current_workspace.verification):
                 agent.terminal.status("Project permission", "npm dependency downloads allowed. Tests run offline.")
                 agent.event("harness", "permissions.npm_download", {"ticket": ticket["id"]})
@@ -2433,10 +2435,25 @@ def run_project(args, repository, parser):
             ticket = drafts.get(key)
             saved = workflow_checkpoints.get(key)
             status = ticket_execution_status().get(key, {}).get("status")
-            if (not ticket or not saved or (key not in pending_escalations()
-                                            and status not in ("awaiting operator", "verification blocked"))
-                    or ticket_status(ticket, approved) != "draft"):
-                raise ValueError("Choose a paused ticket in this project with a saved escalation.")
+            if not ticket or ticket_status(ticket, approved) != "draft":
+                raise ValueError("Choose an unimplemented ticket in this project. Use /tickets to see ticket IDs.")
+            if key not in pending_escalations() and status not in ("awaiting operator", "verification blocked"):
+                filename = validate_write_path(filename)
+                ticket_files = settings.setdefault("permissions", {}).setdefault("ticketFiles", {})
+                permitted = ticket_files.get(key, [])
+                if filename in permitted:
+                    agent.terminal.status("Path approved", f"{filename} is already approved for {key}.")
+                    return
+                if project is not None:
+                    validate_additional_write_path(filename, ticket["owner"], project["owners"], permitted)
+                if confirm_execution(clean(f"allow {key} to write {filename} on its next run")):
+                    ticket_files[key] = [*permitted, filename]
+                    save_settings()
+                    agent.event("harness", "execution.path_preapproved", {"ticket": key, "path": filename})
+                    agent.terminal.status("Path approved", f"{filename} · use /approve {key} to start or resume.")
+                return
+            if not saved:
+                raise ValueError("This ticket has no saved escalation to resume.")
             identity = saved["identity"]
             if identity["repository"] != str(repository) or identity["base"] != base:
                 raise ValueError("This checkpoint belongs to a different project or base commit.")
