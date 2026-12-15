@@ -346,6 +346,20 @@ def matches(path, prefixes):
                for prefix in prefixes)
 
 
+def validate_additional_write_path(filename, owner, owners, permitted):
+    if filename == "PATH":
+        raise ValueError("Replace PATH with a concrete repository-relative filename.")
+    filename = validate_write_path(filename)
+    if matches(filename, [*owners[owner]["implementation"], *(ExactWritePath(p) for p in permitted)]):
+        raise ValueError("This file is already inside the implementation scope.")
+    protected = [p for name, item in owners.items()
+                 for p in item.get("tests", []) + (item.get("implementation", []) if name != owner else [])]
+    if any(matches(filename.casefold(), [p.casefold()]) or matches(p.casefold(), [filename.casefold()])
+           for p in protected):
+        raise ValueError("The file overlaps a protected test path or another owner's scope.")
+    return filename
+
+
 def tool(name, description, *parameters):
     return {"type": "function", "function": {
         "name": name, "description": description,
@@ -1342,8 +1356,23 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
 
         tools["ask_operator"] = (tool("ask_operator", "Pause for a decision with numbered options and free text",
                                       "question", "options_json"), ask)
+        def request_path(path, reason):
+            path = validate_additional_write_path(path, ticket["owner"], project["owners"],
+                                                  state.get("approvedImplementationFiles", []))
+            choice.update(operator_choice(reason, json.dumps([f"Grant write access to {path} and resume"])))
+            choice["writePath"] = path
+            return "Operator path approval requested"
+
+        stop_after = ("submit_recovery", "ask_operator")
+        if environment_blocked or recovery_stage(escalation["source"]) in ("coder", "bootstrap"):
+            tools["request_write_path"] = (
+                tool("request_write_path", "Request one concrete implementation file via a numbered approval. "
+                     "Use only if the file is necessary. A write grant does not repair missing verifier dependencies.",
+                     "path", "reason"), request_path,
+            )
+            stop_after += ("request_write_path",)
         try:
-            agent.run("planner-recovery", recovery_context, tools, stop_after=("submit_recovery", "ask_operator"))
+            agent.run("planner-recovery", recovery_context, tools, stop_after=stop_after)
         except ModelError as error:
             verdict.update(decision="operator", guidance=f"Planner could not decide: {error}")
         if choice and not verdict:
@@ -1878,7 +1907,7 @@ def run_project(args, repository, parser):
                 and saved["workflow"]["stage"] == "verification-blocked"
             ) else None
             approved_verifier = identity["verification"] if environment_pause else None
-            if environment_pause and (args.image or (
+            if environment_pause and (reuse_approved or args.image or (
                 (workspace.path / "package.json").is_file() and npm_verifier(approved_verifier["command"])
                 and npm_cache_directory() is not None
             )):
@@ -2020,11 +2049,10 @@ def run_project(args, repository, parser):
             base = commit
             save_state()
 
-        def allow_path(key, filename):
+        def allow_path(key, filename, *, confirmed=False):
             ticket = drafts.get(key)
             saved = workflow_checkpoints.get(key)
             status = ticket_execution_status().get(key, {}).get("status")
-            verification_blocked = status == "verification blocked"
             if (not ticket or not saved or (key not in pending_escalations()
                                             and status not in ("awaiting operator", "verification blocked"))
                     or ticket_status(ticket, approved) != "draft"):
@@ -2034,34 +2062,27 @@ def run_project(args, repository, parser):
                 raise ValueError("This checkpoint belongs to a different project or base commit.")
             progress = saved["workflow"]
             escalation = progress["escalation"]
+            verification_blocked = escalation["source"] == "verification-environment"
             if not verification_blocked and recovery_stage(escalation["source"]) not in ("coder", "bootstrap"):
                 raise ValueError("This escalation is not at an implementation stage.")
-            filename = validate_write_path(filename)
-            owner = ticket["owner"]
-            owners = identity["project"]["owners"]
             permitted = progress.get("approvedImplementationFiles", [])
-            if matches(filename, [*owners[owner]["implementation"], *(ExactWritePath(p) for p in permitted)]):
-                raise ValueError("This file is already inside the implementation scope.")
-            protected = [p for name, item in owners.items()
-                         for p in item.get("tests", []) + (item.get("implementation", []) if name != owner else [])]
-            if any(matches(filename.casefold(), [p.casefold()]) or matches(p.casefold(), [filename.casefold()])
-                   for p in protected):
-                raise ValueError("The file overlaps a protected test path or another owner's scope.")
-            agent.terminal.sections(f"Additional write permission · {key}", [
-                ("Checkpoint", [("Commit", progress["head"]), ("Additional file", filename)]),
-                ("Escalation", [("Reason", escalation.get("operatorQuestion", escalation["findings"]))]),
-            ], accent="yellow")
-            prompt = ("Approve this one file? [y/N] " if verification_blocked else
-                      "Approve this one file and resume? [y/N] ")
-            if input(prompt).strip().casefold() not in ("y", "yes"):
-                agent.terminal.status("Path approval declined", "The checkpoint is still paused.", style="yellow")
-                return
+            filename = validate_additional_write_path(filename, ticket["owner"], identity["project"]["owners"],
+                                                      permitted)
+            if not confirmed:
+                agent.terminal.sections(f"Additional write permission · {key}", [
+                    ("Checkpoint", [("Commit", progress["head"]), ("Additional file", filename)]),
+                    ("Escalation", [("Reason", escalation.get("operatorQuestion", escalation["findings"]))]),
+                ], accent="yellow")
+                if not confirm_execution(clean(f"{key} with write access to {filename}")):
+                    agent.terminal.status("Path approval declined", "The checkpoint is still paused.", style="yellow")
+                    return
 
             if verification_blocked:
-                progress["approvedImplementationFiles"] = [*permitted, filename]
+                progress.update(stage="verification-blocked", approvedImplementationFiles=[*permitted, filename])
                 save_state()
                 agent.event("harness", "execution.path_approved", {"ticket": key, "commit": progress["head"], "path": filename})
-                agent.terminal.status("Path approved", "The checkpoint is waiting for a working verifier.", style="yellow")
+                agent.terminal.status("Path approved", f"{filename} · retrying the saved verification step.")
+                execute(ticket, scope_confirmed=True)
                 return
 
             result = escalation.get("verificationGate") or {}
@@ -2074,6 +2095,21 @@ def run_project(args, repository, parser):
             save_state()
             agent.event("harness", "execution.path_approved", {"ticket": key, "commit": progress["head"], "path": filename})
             execute(ticket, scope_confirmed=True)
+
+        def handle_path_approval(key, filename, *, confirmed=False):
+            try:
+                allow_path(key, filename, confirmed=confirmed)
+            except (KeyboardInterrupt, EOFError):
+                workspace.git("reset", "--hard", base)
+                agent.terminal.status("Path approval interrupted", "Use /show to inspect the saved state.", style="yellow")
+            except PlannerEscalation as error:
+                workspace.git("reset", "--hard", base)
+                status = ticket_execution_status().get(key, {}).get("status")
+                outcome = "VERIFICATION BLOCKED" if status == "verification blocked" else "OPERATOR DECISION"
+                agent.terminal.result(f"Ticket {key}", outcome, str(error), accent="yellow", markdown=True)
+            except (KeyError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+                workspace.git("reset", "--hard", base)
+                agent.terminal.result("Path approval", "FAILED", str(error), accent="red")
 
         def apply_ticket_snapshot(key=None):
             nonlocal applied_snapshot
@@ -2252,17 +2288,7 @@ def run_project(args, repository, parser):
                         print("Usage: /allow-path ID PATH")
                         continue
                     key, filename = parts[1:]
-                    try:
-                        allow_path(key, filename)
-                    except (KeyboardInterrupt, EOFError):
-                        workspace.git("reset", "--hard", base)
-                        agent.terminal.status("Path approval interrupted", "Use /show to inspect the saved state.", style="yellow")
-                    except PlannerEscalation as error:
-                        workspace.git("reset", "--hard", base)
-                        agent.terminal.result(f"Ticket {key}", "ESCALATED TO OPERATOR", str(error), accent="red", markdown=True)
-                    except (KeyError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
-                        workspace.git("reset", "--hard", base)
-                        agent.terminal.result("Path approval", "FAILED", str(error), accent="red")
+                    handle_path_approval(key, filename)
                     continue
                 if action == "/apply":
                     if len(arguments) > 1:
@@ -2359,13 +2385,13 @@ def run_project(args, repository, parser):
                             if status == "verification blocked":
                                 agent.terminal.result(f"Ticket {key}", "VERIFICATION BLOCKED",
                                                       f"{error}\n\nUse `/approve {key}` to retry the saved check. "
-                                                      f"Use `/allow-path {key} PATH` for a separate file approval.",
+                                                      "Use /help for commands to grant write access to a specific file.",
                                                       accent="yellow", markdown=True)
                                 continue
                             waiting = status == "awaiting operator"
                             agent.terminal.result(f"Ticket {key}", "AWAITING OPERATOR" if waiting else "ESCALATED TO PLANNER",
                                                   str(error) if waiting else (
-                                                      f"{error}\n\nIf a required file needs write access, use /allow-path {key} PATH. "
+                                                      f"{error}\n\nIf a required file needs write access, use `/allow-path {key} <file>`. "
                                                       "For changes to requirements, ask the Planner."
                                                   ),
                                                   accent="red", markdown=True)
@@ -2384,6 +2410,9 @@ def run_project(args, repository, parser):
             if choice:
                 response = choice_response(choice, line)
                 agent.event("operator", "operator.decision_answered", {"ticket": choice_key, **response})
+                if choice_key and choice.get("writePath") and response.get("selectedOption") == 1:
+                    handle_path_approval(choice_key, choice["writePath"], confirmed=True)
+                    continue
                 if choice_key:
                     ticket = drafts[choice_key]
                     progress = workflow_checkpoints[choice_key]["workflow"]
