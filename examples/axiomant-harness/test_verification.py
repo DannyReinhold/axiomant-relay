@@ -47,6 +47,18 @@ class VerificationTest(unittest.TestCase):
                                                    "command": ["node", "--test", "tests/game.test.js"],
                                                    "network": "disabled"})
 
+    def test_native_loader_failure_is_not_a_red_test(self):
+        error = "ERR_DLOPEN_FAILED: rollup.node: failed to map segment from shared object"
+        with patch("harness.subprocess.run", return_value=subprocess.CompletedProcess(
+            [], 1, stdout="", stderr=error
+        )) as run:
+            with self.assertRaisesRegex(VerificationEnvironmentError, "Native dependency loading failed"):
+                self.workspace.verify()
+        args = run.call_args.args[0]
+        self.assertIn("/tmp:rw,exec,nosuid,nodev", args)
+        self.assertEqual(args[args.index("--network") + 1], "none")
+        self.assertIn("--read-only", args)
+
     def test_npx_registry_failure_is_an_offline_setup_error(self):
         result = subprocess.CompletedProcess([], 1, stdout="",
                                              stderr="npm error code EAI_AGAIN\nnpm error getaddrinfo registry.npmjs.org")
@@ -239,6 +251,22 @@ class CoderGateTest(unittest.TestCase):
         self.assertNotIn("operatorQuestion", saved[-1]["escalation"])
         self.assertEqual(saved[-1]["head"], head)
         self.assertEqual([call.args[0] for call in self.agent.run.call_args_list], ["test-engineer", "planner-recovery"])
+
+    def test_legacy_native_loader_escalation_rechecks_existing_tests(self):
+        result = {"exitCode": 1, "log": "ERR_DLOPEN_FAILED: failed to map segment from shared object"}
+        checkpoint = {"head": "saved-tests", "stage": "planner-escalation", "plannerRecoveryUsed": True,
+                      "testAttempts": 1, "report": "Tests ready", "redGate": result,
+                      "escalation": {"source": "test-reviewer", "verificationGate": result, "findings": "Startup failed"}}
+        self.workspace.verify.return_value = {"exitCode": 1, "log": "GameEngine missing"}
+        self.agent.run.side_effect = RuntimeError("inspect review")
+        with self.assertRaisesRegex(RuntimeError, "inspect review"):
+            implementation(self.agent, self.workspace, "base",
+                           {"owners": {"game": {"tests": ["tests"], "implementation": ["src"]}}},
+                           {"id": "T2", "owner": "game"}, resume=checkpoint)
+        self.workspace.verify.assert_called_once()
+        role, context, _ = self.agent.run.call_args.args
+        self.assertEqual(role, "test-reviewer")
+        self.assertEqual(context["verificationGate"]["log"], "GameEngine missing")
 
     def test_npm_environment_blocker_offers_an_executable_operator_decision(self):
         with tempfile.TemporaryDirectory() as directory:
