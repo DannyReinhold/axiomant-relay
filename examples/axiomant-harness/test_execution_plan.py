@@ -224,6 +224,29 @@ class ExecutionApprovalTest(unittest.TestCase):
             self.assertIn("First project ticket", output.getvalue())
             self.assertIn("Second project ticket", output.getvalue())
 
+    def test_operator_can_preapprove_one_file_for_an_unstarted_ticket(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory).resolve()
+            harness.current_repository(repo)
+            out = repo / ".git" / "axiomant-harness"
+            out.mkdir()
+            key = TICKET["id"]
+            filename = "src/engine/index.js"
+            (out / "state.json").write_text(json.dumps({"drafts": {key: TICKET}}), encoding="utf-8")
+            cmdline = ["harness.py", "--repository", str(repo), "--model", "fixture", "--plain"]
+            with patch("sys.argv", cmdline), patch("harness.propose_execution", return_value=PLAN), patch(
+                "harness.implementation", side_effect=ValueError("test run stopped")
+            ) as implement, patch("builtins.input", side_effect=[
+                f"/allow-path {key} {filename}", "", "/quit", f"/approve {key}", "", "/quit",
+            ]), contextlib.redirect_stdout(io.StringIO()):
+                harness.main()
+                implement.assert_not_called()
+                harness.main()
+            self.assertEqual(implement.call_args.args[1].project_files, [filename])
+            permissions = json.loads((out / "settings.json").read_text())["permissions"]
+            self.assertEqual(permissions["ticketFiles"], {key: [filename]})
+            self.assertNotIn("files", permissions)
+
     def test_operator_can_approve_one_extra_file_and_resume_the_paused_checkpoint(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             repo = Path(temp_dir) / "repo"
