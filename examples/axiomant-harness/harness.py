@@ -2,6 +2,7 @@
 """Run the Axiomant planning chat and implementation workflow locally."""
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from difflib import unified_diff
 from hashlib import sha256
@@ -469,9 +470,99 @@ class Agent:
         self.budget = budget if budget is not None else ContextBudget(DEFAULT_CONTEXT_WINDOW, DEFAULT_RESPONSE_RESERVE)
 
     def event(self, role, kind, value):
+        scope = getattr(self, "ticket_metrics", None)
+        if scope is not None:
+            value = {"ticket": scope["ticket"], "attemptId": scope["attemptId"], **value}
+            bucket = {
+                "model.responded": "model", "model.failed": "model", "model.cancelled": "model",
+                "tool.result": "tools", "build.completed": "gates", "build.blocked": "gates",
+                "workflow.stage_transition": "stages",
+            }.get(kind)
+            if bucket:
+                data = scope["measurements"].setdefault(bucket, {})
+                label = value.get("stage", role) if bucket in ("stages", "gates") else role
+                totals = data.setdefault(label, {"count": 0, "seconds": 0.0})
+                totals["count"] += 1
+                totals["seconds"] = round(totals["seconds"] + value.get("elapsedSeconds", 0), 3)
+                for key, count in (value.get("usage") or {}).items():
+                    if type(count) is int:
+                        usage = totals.setdefault("usage", {})
+                        usage[key] = usage.get(key, 0) + count
+                if kind in ("model.failed", "model.cancelled", "build.blocked") or value.get("failed"):
+                    totals["failures"] = totals.get("failures", 0) + 1
         with self.trace.open("a", encoding="utf-8") as log:
             print(json.dumps({"time": datetime.now(timezone.utc).isoformat(),
                               "role": role, "kind": kind, "value": value}, ensure_ascii=False), file=log)
+
+    @contextmanager
+    def measure_ticket(self, ticket, workflow, checkpoint, current_stage):
+        started = time.monotonic()
+        metrics = {
+            "schemaVersion": 1, "ticket": ticket, "workflow": workflow, "attemptId": uuid.uuid4().hex,
+            "startedAt": datetime.now(timezone.utc).isoformat(),
+            "resumedFrom": checkpoint["stage"] if checkpoint else None, "measurements": {},
+        }
+        if checkpoint and checkpoint.get("savedAt"):
+            saved_at = datetime.fromisoformat(checkpoint["savedAt"])
+            metrics["checkpointAgeSeconds"] = round((datetime.now(timezone.utc) - saved_at).total_seconds(), 3)
+            if "operatorWaitSeconds" in checkpoint:
+                metrics["operatorWaitSeconds"] = checkpoint["operatorWaitSeconds"]
+        self.ticket_metrics = metrics
+        outcome = "finished"
+        try:
+            yield
+        except PlannerEscalation:
+            outcome = "paused"
+            raise
+        except (KeyboardInterrupt, EOFError):
+            outcome = "interrupted"
+            raise
+        except Exception:
+            outcome = "failed"
+            raise
+        finally:
+            self.ticket_metrics = None
+            metrics.update(outcome=outcome, lastStage=current_stage(),
+                           finishedAt=datetime.now(timezone.utc).isoformat(),
+                           activeSeconds=round(time.monotonic() - started, 3))
+            with self.trace.with_name("ticket-metrics.jsonl").open("a", encoding="utf-8") as log:
+                print(json.dumps(metrics, ensure_ascii=False), file=log)
+            self.event("harness", "workflow.attempt_summary", metrics)
+            parts = [f"{metrics['activeSeconds']:.1f}s active"]
+            for key, label in (("model", "model"), ("gates", "gates"), ("tools", "tools incl. nested work")):
+                buckets = metrics["measurements"].get(key, {})
+                if buckets:
+                    parts.append(f"{sum(v['seconds'] for v in buckets.values()):.1f}s {label}"
+                                 f" ({sum(v['count'] for v in buckets.values())})")
+            if "operatorWaitSeconds" in metrics:
+                parts.append(f"{metrics['operatorWaitSeconds']:.1f}s since operator decision requested")
+            self.terminal.status(f"Timing · {ticket}", " · ".join(parts))
+
+    def ticket_timing(self, ticket):
+        path = self.trace.with_name("ticket-metrics.jsonl")
+        if not path.exists():
+            return []
+        attempts = 0
+        active = 0.0
+        operator_wait = 0.0
+        model_seconds = 0.0
+        with path.open(encoding="utf-8") as log:
+            for line in log:
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if record.get("ticket") != ticket:
+                    continue
+                attempts += 1
+                active += record["activeSeconds"]
+                operator_wait += record.get("operatorWaitSeconds", 0)
+                model_seconds += sum(role["seconds"] for role in record["measurements"].get("model", {}).values())
+        if not attempts:
+            return []
+        return [("Measured attempts", attempts), ("Active", f"{active:.1f}s"),
+                ("Model response time", f"{model_seconds:.1f}s"),
+                ("Recorded operator wait", f"{operator_wait:.1f}s")]
 
     def model_profile(self, role):
         if role == "planner-compaction" and role not in self.role_profiles:
@@ -1057,6 +1148,9 @@ def legacy_recovery_stage(workflow):
         (escalation.get("verificationGate") or workflow.get("redGate") or {}).get("log", "")
     ):
         return "test-gate"
+    if (escalation["source"] == "progress-reviewer" and not workflow.get("progressGateChecked")
+            and workflow.get("testCommit") and workflow["head"] != workflow["testCommit"]):
+        return "coder-progress-gate"
     findings = escalation["findings"].lower()
     if (escalation["source"] == "test-reviewer" and workflow.get("redGate")
             and not workflow.get("dependencyReviewRetried") and "package.json" in findings
@@ -1096,7 +1190,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         "policy": "Tests run offline. The harness prepares npm dependencies from the current package.json and "
                   "lockfile before verification, using the cache or an approved download. Changes to implementation "
                   "dependencies belong to the coder. Judge the red test suite on its actual failure and coverage. "
-                  "A dependency that the coder still needs to declare is not itself a reason to reject a valid red.",
+                  "A dependency that the coder still needs to declare is not itself a reason to reject a valid red. "
+                  "A lockfile is optional for npm preparation. Without it the harness uses npm install.",
     }
 
     def verify():
@@ -1307,12 +1402,16 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
 
     def run_gate(stage, commit, attempt=None, *, expect_red=False):
         agent.terminal.status("Verification gate", f"Running approved checks after {stage}")
+        gate_started = time.monotonic()
         try:
             result = verify()
         except VerificationEnvironmentError as error:
+            agent.event("verification", "build.blocked", {**run_info, "stage": stage, "commit": commit,
+                        "elapsedSeconds": round(time.monotonic() - gate_started, 3), "error": str(error)})
             escalate("verification-environment", str(error), {"environmentError": str(error)},
                      retry_stage=state["stage"])
             return None
+        gate_seconds = round(time.monotonic() - gate_started, 3)
         red = result["exitCode"] != 0
         passed = red == expect_red
         message = ("Expected red result" if red else "Tests passed before implementation; expected red") if expect_red else (
@@ -1320,8 +1419,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         agent.event("verification", "build.completed",
                     {**result, **run_info, "stage": stage, "commit": commit, "attempt": attempt,
                      "activeSeconds": round(time.monotonic() - started, 3),
-                     "expected": "red" if expect_red else "green", "passed": passed})
-        details = f"Stage: {stage} · Exit code: {result['exitCode']}"
+                     "expected": "red" if expect_red else "green", "passed": passed, "elapsedSeconds": gate_seconds})
+        details = f"Stage: {stage} · Exit code: {result['exitCode']} · {gate_seconds:.1f}s"
         if not passed and red and result.get("log"):
             summary = gate_context(result, {})
             if summary.get("failures"):
@@ -1354,6 +1453,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
     if resume:
         workspace.git("reset", "--hard", state["head"])
         recovery = legacy_recovery_stage(state)
+        if recovery == "coder-progress-gate":
+            state.update(stage=recovery, report="Saved Coder work after reaching the model call limit.")
         if recovery == "test-reviewer":
             state.update(stage="test-reviewer", dependencyReviewRetried=True, plannerRecoveryUsed=False)
             if save_checkpoint:
@@ -1369,7 +1470,16 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             state.update(stage="test-gate")
         agent.terminal.status("Checkpoint", f"Resuming at {state['stage']}")
 
+    stage_started = time.monotonic()
+
     def advance(stage, **updates):
+        nonlocal stage_started
+        now = time.monotonic()
+        agent.event("harness", "workflow.stage_transition", {
+            **run_info, "stage": state["stage"], "nextStage": stage, "commit": updates.get("head", state["head"]),
+            "elapsedSeconds": round(now - stage_started, 3),
+        })
+        stage_started = now
         state.update(stage=stage, **updates)
         if save_checkpoint:
             save_checkpoint(state.copy())
@@ -1623,7 +1733,11 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                                              "commit-tree", tree, "-p", head,
                                              "-m", f"{ticket['id']}: unfinished Coder work").strip()
                     state["head"] = snapshot
-                escalate("progress-reviewer", str(error))
+                if state["head"] != head:
+                    advance("coder-progress-gate", report=str(error), progressGateChecked=False)
+                    workspace.git("reset", "--hard", snapshot)
+                else:
+                    escalate("progress-reviewer", str(error))
                 continue
             workspace.gate(state["testCommit"], implementation_paths, all_tests)
             if objection:
@@ -1681,6 +1795,15 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 repair_approved_tests(stage, verdict["findings"], result)
             else:
                 escalate(stage, verdict["findings"], result)
+        elif stage == "coder-progress-gate":
+            result = run_gate("coder-progress", head)
+            if result is None:
+                continue
+            state["progressGateChecked"] = True
+            if result["exitCode"] == 0:
+                advance("complete" if direct else "reviewer", gate=result)
+            else:
+                escalate("progress-reviewer", state["report"], result, retry_stage="coder")
         elif stage == "coder-gate":
             result = run_gate("coder", head, state["coderAttempts"])
             if result is None:
@@ -2036,7 +2159,7 @@ def run_project(args, repository, parser):
                 next_stage = checkpoint["stage"]
                 if legacy_recovery_stage(checkpoint):
                     next_stage = legacy_recovery_stage(checkpoint)
-                    if next_stage not in ("test-gate", "test-reviewer"):
+                    if next_stage not in ("test-gate", "test-reviewer", "coder-progress-gate"):
                         next_stage = "planner-recovery"
                 detail.update(nextStage=next_stage, checkpoint=checkpoint["head"])
                 if status == "draft":
@@ -2095,7 +2218,7 @@ def run_project(args, repository, parser):
             progress = saved["workflow"] if same_checkpoint else None
             environment_pause = progress if progress and progress["stage"] == "verification-blocked" else None
             approved_verifier = identity.get("verification")
-            if progress and legacy_recovery_stage(progress) in ("test-gate", "test-reviewer") and not args.image:
+            if progress and legacy_recovery_stage(progress) in ("test-gate", "test-reviewer", "coder-progress-gate") and not args.image:
                 return validated_execution_plan(
                     {**identity["project"]["owners"][ticket["owner"]], "image": approved_verifier["image"],
                      "verificationCommand": approved_verifier["command"]}, ticket, workflow=args.workflow,
@@ -2221,6 +2344,8 @@ def run_project(args, repository, parser):
                     agent.terminal.status("Checkpoint", "Starting over because the saved checkpoint cannot be reused.", style="yellow")
 
             def save_checkpoint(progress):
+                progress["savedAt"] = datetime.now(timezone.utc).isoformat()
+                progress.pop("operatorWaitSeconds", None)
                 previous = workflow_checkpoints.get(key)
                 if previous and previous["workflow"]["head"] == progress["head"]:
                     ref = previous["ref"]
@@ -2234,8 +2359,12 @@ def run_project(args, repository, parser):
 
             try:
                 workflow_options = {"workflow": args.workflow} if args.workflow != "classic" else {}
-                commit = implementation(agent, current_workspace, base, current_project, ticket,
-                                        resume=resume, save_checkpoint=save_checkpoint, **workflow_options)
+                def current_stage():
+                    return workflow_checkpoints.get(key, {}).get("workflow", {}).get("stage")
+
+                with agent.measure_ticket(key, args.workflow, resume, current_stage):
+                    commit = implementation(agent, current_workspace, base, current_project, ticket,
+                                            resume=resume, save_checkpoint=save_checkpoint, **workflow_options)
             except VerificationEnvironmentError as error:
                 if resume and resume["stage"] == "verification-blocked":
                     raise PlannerEscalation(str(error)) from error
@@ -2559,7 +2688,8 @@ def run_project(args, repository, parser):
                                    ("Context window", f"{agent.budget.window:,} tokens"),
                                    ("Response reserve", f"{agent.budget.reserve:,} tokens"),
                                    ("Socket timeout", f"{agent.timeout}s")]),
-                        ("Files", [("Session", state_file), ("Trace", agent.trace)]),
+                        ("Files", [("Session", state_file), ("Trace", agent.trace),
+                                   ("Ticket metrics", agent.trace.with_name("ticket-metrics.jsonl"))]),
                     ])
                 elif action in commands_with_id:
                     key = arguments[0]
@@ -2576,6 +2706,9 @@ def run_project(args, repository, parser):
                                 ("Last outcome", "lastOutcome"), ("Reason", "lastError"),
                             ) if field in detail]
                             agent.terminal.sections(f"Execution · {key}", [("Saved status", rows)])
+                        timing = agent.ticket_timing(key)
+                        if timing:
+                            agent.terminal.sections(f"Timing · {key}", [("All measured attempts", timing)])
                         if escalation:
                             agent.terminal.result(f"Ticket {key}", "ESCALATED", escalation["findings"],
                                                   accent="red", markdown=True)
@@ -2626,6 +2759,13 @@ def run_project(args, repository, parser):
                 response = choice_response(choice, line)
                 agent.event("operator", "operator.decision_answered", {"ticket": choice_key, **response})
                 approved_action = choice.get("action") if response.get("selectedOption") == 1 else None
+                if choice_key:
+                    progress = workflow_checkpoints[choice_key]["workflow"]
+                    if progress.get("savedAt"):
+                        requested = datetime.fromisoformat(progress["savedAt"])
+                        progress["operatorWaitSeconds"] = round(
+                            (datetime.now(timezone.utc) - requested).total_seconds(), 3
+                        )
                 if choice_key and choice.get("writePath") and response.get("selectedOption") == 1 and (
                     approved_action in (None, "grant_write_path")
                 ):
