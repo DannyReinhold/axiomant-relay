@@ -369,3 +369,41 @@ class ExecutionApprovalTest(unittest.TestCase):
             saved = (repo / ".git" / "axiomant-harness" / "settings.json").read_text(encoding="utf-8")
             self.assertIn("TEST_PROVIDER_KEY", saved)
             self.assertNotIn("test-key-not-for-storage", saved)
+
+    def test_verifier_replacement_keeps_test_checkpoint_and_write_paths(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = Path(temp_dir).resolve()
+            harness.current_repository(repo)
+            out = repo / ".git" / "axiomant-harness"
+            out.mkdir()
+            key = TICKET["id"]
+            (out / "state.json").write_text(json.dumps({"drafts": {key: TICKET}}), encoding="utf-8")
+            cmdline = ["harness.py", "--repository", str(repo), "--model", "fixture", "--plain"]
+            attempts = []
+
+            def implement(agent, workspace, initial, project, ticket, *, resume, save_checkpoint):
+                attempts.append(resume)
+                if len(attempts) == 1:
+                    (workspace.path / "index.html").write_text("tests checkpoint fixture", encoding="utf-8")
+                    workspace.git("add", "index.html")
+                    workspace.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Saved")
+                    head = workspace.git("rev-parse", "HEAD").strip()
+                    save_checkpoint({"stage": "verification-blocked", "head": head, "recoveryStage": "test-gate",
+                                     "escalation": {"source": "verification-environment", "findings": "Vitest missing"}})
+                    raise harness.PlannerEscalation("Vitest missing")
+                self.assertEqual(workspace.image, "vitest-offline:1")
+                self.assertEqual(resume["recoveryStage"], "test-gate")
+                self.assertEqual(workspace.git("show", resume["head"] + ":index.html"), "tests checkpoint fixture")
+                return resume["head"]
+
+            with patch.dict(os.environ, {"RELAY_MODEL_ENDPOINT": "http://127.0.0.1:1"}), patch(
+                "sys.argv", cmdline
+            ), patch("harness.propose_execution", side_effect=[PLAN, {**PLAN, "image": "vitest-offline:1"}]) as propose, patch(
+                "harness.implementation", side_effect=implement
+            ), patch("builtins.input", side_effect=[
+                f"/approve {key}", "", "/quit", f"/approve {key}", "", "/quit",
+            ]), contextlib.redirect_stdout(io.StringIO()):
+                harness.main()
+                harness.main()
+            self.assertEqual(len(attempts), 2)
+            self.assertIn("Vitest missing", propose.call_args.args)
