@@ -799,22 +799,54 @@ def plan(agent, workspace, base, project, history, drafts, memory=None, *, escal
     return run_planner(context(history[memory["through"]:], memory["summary"]))
 
 
-def propose_execution(agent, workspace, base, ticket, image, earlier, unavailable=None, *, workflow="classic"):
+def propose_execution(agent, workspace, base, ticket, image, earlier, unavailable=None, *,
+                      workflow="classic", locked_scope=None):
     proposal = {}
+    blocker = None
 
     def submit(plan_json):
         validated = validated_execution_plan(json.loads(plan_json), ticket, image, workflow=workflow)
-        proposal.clear()
+        if locked_scope is not None:
+            for field in ("implementation", "tests"):
+                if set(validated[field]) != set(locked_scope[field]):
+                    raise ValueError(f"Keep approved {field} paths {json.dumps(locked_scope[field])}. "
+                                     "Propose verifier settings only, or report the missing prerequisite.")
+                validated[field] = locked_scope[field]
         proposal.update(validated)
         return "Proposal validated. The operator must confirm it before execution."
+
+    def report_blocker(reason):
+        nonlocal blocker
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("Describe the missing prerequisite and what would unblock verification.")
+        blocker = reason.strip()[:4000]
+        return "Verifier prerequisite recorded."
 
     tools = read_tools(workspace, base)
     tools["propose_execution"] = (
         tool("propose_execution", "Submit execution settings for operator confirmation", "plan_json"), submit,
     )
-    agent.run("execution-plan", {"ticket": ticket, "imageOverride": image, "previousOwnerPlan": earlier,
-                                 "previousVerificationFailure": unavailable, "workflow": workflow},
-              tools, stop_after="propose_execution")
+    context = {"ticket": ticket, "imageOverride": image, "previousOwnerPlan": earlier,
+               "previousVerificationFailure": unavailable, "workflow": workflow}
+    stop_after = "propose_execution"
+    if locked_scope is not None:
+        context["verifierRecovery"] = {
+            "approvedWritePaths": locked_scope,
+            "instruction": (
+                "Keep both approved path lists. Recover only the verifier so the saved checkpoint can resume. "
+                "The verifier runs offline. A fail-fast command cannot supply missing tools or dependencies. "
+                "Propose a verifier that addresses the recorded cause. If a necessary image, dependency, "
+                "or other prerequisite is unavailable, report it with report_verifier_blocker."
+            ),
+        }
+        tools["report_verifier_blocker"] = (
+            tool("report_verifier_blocker", "Record the prerequisite needed to resume offline verification", "reason"),
+            report_blocker,
+        )
+        stop_after = ("propose_execution", "report_verifier_blocker")
+    agent.run("execution-plan", context, tools, stop_after=stop_after)
+    if blocker is not None:
+        raise PlannerEscalation(blocker)
     if not proposal:
         raise ValueError("The agent supplied no valid execution proposal")
     return proposal
@@ -1795,11 +1827,16 @@ def run_project(args, repository, parser):
                 if environment_pause and cached:
                     earlier = cached["settings"]
                 options = {"workflow": args.workflow} if args.workflow != "classic" else {}
-                proposal = propose_execution(agent, workspace, base, ticket, args.image, earlier, failure, **options)
-            if environment_pause:
-                prior_owner = saved["identity"]["project"]["owners"][ticket["owner"]]
-                if any(proposal[field] != prior_owner[field] for field in ("implementation", "tests")):
-                    raise ValueError("A verifier replacement must keep the approved implementation and test paths.")
+                if environment_pause:
+                    options["locked_scope"] = saved["identity"]["project"]["owners"][ticket["owner"]]
+                try:
+                    proposal = propose_execution(agent, workspace, base, ticket, args.image, earlier, failure, **options)
+                except PlannerEscalation:
+                    raise
+                except (ValueError, ModelError) as error:
+                    if environment_pause:
+                        raise PlannerEscalation(f"No usable replacement verifier was proposed. {error}") from error
+                    raise
             agent.terminal.sections(f"Execution proposal · {key}", [
                 ("Write access", [("Implementation", "\n".join(proposal["implementation"])),
                                   ("Tests", ("Existing checks are read-only" if args.workflow == "direct" else
