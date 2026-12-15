@@ -835,6 +835,10 @@ def propose_execution(agent, workspace, base, ticket, image, earlier, unavailabl
             "instruction": (
                 "Keep both approved path lists. Recover only the verifier so the saved checkpoint can resume. "
                 "The verifier runs offline. A fail-fast command cannot supply missing tools or dependencies. "
+                "Repository tools only inspect Git content. Untracked dependencies and tools baked into an "
+                "image cannot be inferred from that listing. A missing image override only means the operator "
+                "has not selected a replacement. Distinguish prerequisites for running the tests from missing "
+                "product code and dependencies the implementation stage is supposed to add. "
                 "Propose a verifier that addresses the recorded cause. If a necessary image, dependency, "
                 "or other prerequisite is unavailable, report it with report_verifier_blocker."
             ),
@@ -1810,7 +1814,16 @@ def run_project(args, repository, parser):
                 and identity.get("workflow", "classic") == args.workflow
                 and saved["workflow"]["stage"] == "verification-blocked"
             ) else None
-            if (cached and cached.get("ticket") == ticket and cached.get("base") == base
+            if environment_pause and args.image:
+                approved_verifier = identity["verification"]
+                approved_paths = identity["project"]["owners"][ticket["owner"]]
+                proposal = validated_execution_plan(
+                    {**approved_paths, "verificationCommand": approved_verifier["command"]},
+                    ticket, args.image, workflow=args.workflow,
+                )
+                if args.image == approved_verifier["image"]:
+                    return proposal
+            elif (cached and cached.get("ticket") == ticket and cached.get("base") == base
                     and cached.get("workflow", "classic") == args.workflow and not cached.get("verificationFailure")
                     and not environment_pause):
                 proposal = validated_execution_plan(cached["settings"], ticket, args.image, workflow=args.workflow)
@@ -1917,6 +1930,8 @@ def run_project(args, repository, parser):
                 commit = implementation(agent, current_workspace, base, current_project, ticket,
                                         resume=resume, save_checkpoint=save_checkpoint, **workflow_options)
             except VerificationEnvironmentError as error:
+                if resume and resume["stage"] == "verification-blocked":
+                    raise PlannerEscalation(str(error)) from error
                 if project is None:
                     execution_plans[ticket["id"]]["verificationFailure"] = str(error)
                     save_state()
@@ -1941,8 +1956,10 @@ def run_project(args, repository, parser):
         def allow_path(key, filename):
             ticket = drafts.get(key)
             saved = workflow_checkpoints.get(key)
-            waiting = ticket_execution_status().get(key, {}).get("status") == "awaiting operator"
-            if (not ticket or not saved or (key not in pending_escalations() and not waiting)
+            status = ticket_execution_status().get(key, {}).get("status")
+            verification_blocked = status == "verification blocked"
+            if (not ticket or not saved or (key not in pending_escalations()
+                                            and status not in ("awaiting operator", "verification blocked"))
                     or ticket_status(ticket, approved) != "draft"):
                 raise ValueError("Choose a paused ticket in this project with a saved escalation.")
             identity = saved["identity"]
@@ -1950,7 +1967,7 @@ def run_project(args, repository, parser):
                 raise ValueError("This checkpoint belongs to a different project or base commit.")
             progress = saved["workflow"]
             escalation = progress["escalation"]
-            if recovery_stage(escalation["source"]) not in ("coder", "bootstrap"):
+            if not verification_blocked and recovery_stage(escalation["source"]) not in ("coder", "bootstrap"):
                 raise ValueError("This escalation is not at an implementation stage.")
             filename = validate_write_path(filename)
             owner = ticket["owner"]
@@ -1967,8 +1984,17 @@ def run_project(args, repository, parser):
                 ("Checkpoint", [("Commit", progress["head"]), ("Additional file", filename)]),
                 ("Escalation", [("Reason", escalation.get("operatorQuestion", escalation["findings"]))]),
             ], accent="yellow")
-            if input("Approve this one file and resume? [y/N] ").strip().casefold() not in ("y", "yes"):
+            prompt = ("Approve this one file? [y/N] " if verification_blocked else
+                      "Approve this one file and resume? [y/N] ")
+            if input(prompt).strip().casefold() not in ("y", "yes"):
                 agent.terminal.status("Path approval declined", "The checkpoint is still paused.", style="yellow")
+                return
+
+            if verification_blocked:
+                progress["approvedImplementationFiles"] = [*permitted, filename]
+                save_state()
+                agent.event("harness", "execution.path_approved", {"ticket": key, "commit": progress["head"], "path": filename})
+                agent.terminal.status("Path approved", "The checkpoint is waiting for a working verifier.", style="yellow")
                 return
 
             result = escalation.get("verificationGate") or {}
@@ -2265,7 +2291,9 @@ def run_project(args, repository, parser):
                             status = ticket_execution_status().get(key, {}).get("status")
                             if status == "verification blocked":
                                 agent.terminal.result(f"Ticket {key}", "VERIFICATION BLOCKED",
-                                                      f"{error}\n\nUse /approve {key} to retry with a corrected verifier.",
+                                                      f"{error}\n\nIf you have a working offline image, restart with "
+                                                      f"`--image IMAGE` and use `/approve {key}` to retry the saved check. "
+                                                      f"Use `/allow-path {key} PATH` for a separate file approval.",
                                                       accent="yellow", markdown=True)
                                 continue
                             waiting = status == "awaiting operator"
