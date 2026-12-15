@@ -111,6 +111,20 @@ same Python interpreter that runs the harness:
 python -m pip install -r examples/axiomant-harness/requirements.txt
 ```
 
+### Paste screenshots into Planner chat
+
+Copy a screenshot to your clipboard and press **Ctrl+G** at the Axiomant
+prompt, or enter `/paste` in the line-oriented interface. Add your question
+and press Enter. Pressing Enter with no text asks the Planner to inspect the
+image. Pasting another screenshot replaces the current attachment.
+`/clear-image` removes it.
+
+The selected Planner endpoint must accept multimodal Chat Completions
+requests. Axiomant attaches one PNG per message, scaled to at most 1600
+pixels on the longest side. It sends the image when you submit and omits the
+raw image from session history and the request trace.
+
+
 Enter submits. Shift+Enter adds a line when the terminal reports it separately
 from Enter. Ctrl+J also adds a line in the interactive editor. For line-by-line
 composition, use `/compose`, then type `/send` on its own line to submit or
