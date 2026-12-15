@@ -116,6 +116,10 @@ def verifier_blocker_message(evidence):
 class VerificationEnvironmentError(RuntimeError):
     """The verifier could not run in the approved environment."""
 
+    def __init__(self, message, *, exit_code=None):
+        super().__init__(message)
+        self.exit_code = exit_code
+
 
 class PlannerEscalation(ValueError):
     """The workflow needs a revised ticket before it can continue."""
@@ -259,12 +263,29 @@ class Workspace:
         dependency_image = self.provision_npm()
         script = 'mkdir /tmp/project && cp -R /work/. /tmp/project/ && cd /tmp/project || exit 125; '
         if dependency_image:
-            script += 'cp -R /relay-dependencies/node_modules ./ || exit 125; '
+            script += 'rm -rf ./node_modules && cp -R /relay-dependencies/node_modules ./ || exit 125; '
         if npm_verifier(self.verification):
             script += 'export npm_config_offline=true; '
-        return self.run_verifier_container(
-            script + 'exec "$@"', self.verification, mount_workspace=True, image_override=dependency_image,
-        )
+        try:
+            return self.run_verifier_container(
+                script + 'exec "$@"', self.verification, mount_workspace=True, image_override=dependency_image,
+            )
+        except VerificationEnvironmentError as error:
+            arguments = self.verification[1:]
+            if arguments[:1] == ["--no-install"]:
+                arguments = arguments[1:]
+            if not (error.exit_code == 126 and PurePosixPath(self.verification[0]).name == "npx"
+                    and arguments[:1] == ["vitest"]
+                    and re.search(r"(?m)\bvitest: Permission denied[ \t]*$", str(error))):
+                raise
+            entrypoint = "./node_modules/vitest/vitest.mjs"
+            result = self.run_verifier_container(
+                script + 'test -r "$2" || { printf "%s\\n" "Local Vitest entry point is not readable" >&2; exit 126; }; '
+                'exec "$@"',
+                ["node", entrypoint, *arguments[1:]], mount_workspace=True, image_override=dependency_image,
+            )
+            return {**result, "log": "Vitest launcher was not executable. Ran the local entry point with Node.\n"
+                                     + result["log"]}
 
     def run_verifier_container(self, script, command_args, *, mount_workspace=False, image_override=None):
         if not self.image:
@@ -297,7 +318,7 @@ class Workspace:
             else:
                 reason = f"Could not run verification in {self.image} (exit {run.returncode})"
             details = log.strip()[-1000:]
-            raise VerificationEnvironmentError(f"{reason}: {details}" if details else reason)
+            raise VerificationEnvironmentError(f"{reason}: {details}" if details else reason, exit_code=run.returncode)
         return {"exitCode": run.returncode, "log": log}
 
     def changes(self, base):
@@ -2181,7 +2202,8 @@ def run_project(args, repository, parser):
             except PlannerEscalation as error:
                 workspace.git("reset", "--hard", base)
                 status = ticket_execution_status().get(key, {}).get("status")
-                outcome = "VERIFICATION BLOCKED" if status == "verification blocked" else "OPERATOR DECISION"
+                outcome = {"awaiting operator": "AWAITING OPERATOR",
+                           "verification blocked": "VERIFICATION BLOCKED"}.get(status, "ESCALATED TO PLANNER")
                 agent.terminal.result(f"Ticket {key}", outcome, str(error), accent="yellow", markdown=True)
             except (KeyError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
                 workspace.git("reset", "--hard", base)
@@ -2516,8 +2538,10 @@ def run_project(args, repository, parser):
                         workspace.git("reset", "--hard", base)
                     except PlannerEscalation as error:
                         workspace.git("reset", "--hard", base)
-                        agent.terminal.result(f"Ticket {choice_key}", "OPERATOR DECISION", str(error),
-                                              accent="yellow", markdown=True)
+                        status = ticket_execution_status().get(choice_key, {}).get("status")
+                        outcome = {"awaiting operator": "AWAITING OPERATOR",
+                                   "verification blocked": "VERIFICATION BLOCKED"}.get(status, "ESCALATED TO PLANNER")
+                        agent.terminal.result(f"Ticket {choice_key}", outcome, str(error), accent="yellow", markdown=True)
                     except (KeyError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
                         record_outcome(ticket, "failed", str(error))
                         workspace.git("reset", "--hard", base)
