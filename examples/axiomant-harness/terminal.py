@@ -18,11 +18,12 @@ except ImportError:
     Console = None
 
 
-WELCOME_ART = r""" /\  \  / ====  __  |  |  /\  |  | ====    __   ___ |     /\  \  /
-/  \  \/   ||  /  \ |\/| /  \ |\ |  ||    |  \ |    |    /  \  \/
-|--|  /\   ||  |  | |  | |--| | \|  ||    |__/ |--  |    |--|  ||
-|  | /  \  ||  |  | |  | |  | |  |  ||    | \  |    |    |  |  ||
-|  |      ==== \__/ |  | |  | |  |  ||    |  \ |___ |___ |  |  ||"""
+WELCOME_ART = """      ###   ## ##  #####   ###   #   #   ###   #   #  #####
+    ## ##  ## ##    #    ## ##  ## ##  ## ##  ##  #    #
+   ## ##   ###     #    ## ##  #####  ## ##  ### #    #
+  #####    #      #    ## ##  # # #  #####  # ###    #
+ ## ##   ###     #    ## ##  #   #  ## ##  #  ##    #
+## ##  ## ##  #####   ###   #   #  ## ##  #   #    #"""
 
 
 TICKET_STATUS_STYLES = {
@@ -57,7 +58,7 @@ class Terminal:
         self.updated = 0.0
 
     def welcome(self):
-        title = "Welcome to Axiomant Relay"
+        title = "Welcome to Axiomant"
         credit = "By Danny Reinhold  /  Built with AI assistance"
         if self.console is None:
             print(f"{WELCOME_ART}\n\n{title}\n{credit}\n", flush=True)
@@ -65,13 +66,10 @@ class Terminal:
         blocks = [Text(title, style="bold"), Text(credit, style="dim")]
         if self.console.width >= max(map(len, WELCOME_ART.splitlines())) + 4:
             logo = Text()
-            relay_column = 42
             for row, line in enumerate(WELCOME_ART.splitlines()):
-                left, right = line[:relay_column], line[relay_column:]
                 if row:
                     logo.append("\n")
-                logo.append(left, style="bold bright_cyan")
-                logo.append(right, style="bold bright_blue")
+                logo.append(line, style="bold bright_cyan" if row < 3 else "bold cyan")
             blocks[:0] = [logo, Text()]
         self.console.print(Panel(Group(*blocks), border_style="cyan", padding=(1, 1),
                                  expand=False))
