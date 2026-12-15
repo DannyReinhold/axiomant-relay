@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
-from harness import ModelError, PlannerEscalation, VerificationEnvironmentError, Workspace, gate_context, implementation
+from harness import ModelError, PlannerEscalation, VerificationEnvironmentError, Workspace, gate_context, implementation, legacy_recovery_stage
 
 
 class VerificationTest(unittest.TestCase):
@@ -251,6 +251,20 @@ class CoderGateTest(unittest.TestCase):
         self.assertNotIn("operatorQuestion", saved[-1]["escalation"])
         self.assertEqual(saved[-1]["head"], head)
         self.assertEqual([call.args[0] for call in self.agent.run.call_args_list], ["test-engineer", "planner-recovery"])
+
+    def test_legacy_manifest_escalation_reopens_review_without_dependency_keyword(self):
+        checkpoint = {
+            "stage": "planner-escalation",
+            "plannerRecoveryUsed": True,
+            "redGate": {"exitCode": 1, "log": "GameEngine is not a constructor"},
+            "escalation": {
+                "source": "test-reviewer",
+                "findings": "package.json does not list chess.js and the verification image has network disabled.",
+            },
+        }
+        self.assertEqual(legacy_recovery_stage(checkpoint), "test-reviewer")
+        checkpoint["dependencyReviewRetried"] = True
+        self.assertIsNone(legacy_recovery_stage(checkpoint))
 
     def test_legacy_native_loader_escalation_rechecks_existing_tests(self):
         result = {"exitCode": 1, "log": "ERR_DLOPEN_FAILED: failed to map segment from shared object"}
