@@ -370,6 +370,20 @@ class ExecutionApprovalTest(unittest.TestCase):
             self.assertIn("TEST_PROVIDER_KEY", saved)
             self.assertNotIn("test-key-not-for-storage", saved)
 
+    def test_verifier_recovery_validates_scope_before_accepting_proposal(self):
+        def run(role, context, tools, *, stop_after):
+            submit = tools["propose_execution"][1]
+            with self.assertRaisesRegex(ValueError, "Keep approved implementation paths"):
+                submit(json.dumps({**PLAN, "implementation": ["index.html", "package.json"]}))
+            with self.assertRaisesRegex(ValueError, "Keep approved tests paths"):
+                submit(json.dumps({**PLAN, "tests": ["tests/replacement.js"]}))
+            submit(json.dumps({**PLAN, "image": "vitest-offline:1"}))
+
+        with patch("harness.read_tools", return_value={}), patch.object(harness.Agent, "run", side_effect=run):
+            proposal = harness.propose_execution(harness.Agent.__new__(harness.Agent), None, "base", TICKET,
+                                                 None, PLAN, "Vitest missing", locked_scope=PLAN)
+        self.assertEqual(proposal, {**PLAN, "image": "vitest-offline:1"})
+
     def test_verifier_replacement_keeps_test_checkpoint_and_write_paths(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             repo = Path(temp_dir).resolve()
@@ -398,12 +412,17 @@ class ExecutionApprovalTest(unittest.TestCase):
 
             with patch.dict(os.environ, {"RELAY_MODEL_ENDPOINT": "http://127.0.0.1:1"}), patch(
                 "sys.argv", cmdline
-            ), patch("harness.propose_execution", side_effect=[PLAN, {**PLAN, "image": "vitest-offline:1"}]) as propose, patch(
+            ), patch("harness.propose_execution", side_effect=[
+                PLAN, harness.PlannerEscalation("Offline image is missing Vitest"), {**PLAN, "image": "vitest-offline:1"},
+            ]) as propose, patch(
                 "harness.implementation", side_effect=implement
             ), patch("builtins.input", side_effect=[
-                f"/approve {key}", "", "/quit", f"/approve {key}", "", "/quit",
-            ]), contextlib.redirect_stdout(io.StringIO()):
+                f"/approve {key}", "", "/quit", f"/approve {key}", "/quit", f"/approve {key}", "", "/quit",
+            ]), contextlib.redirect_stdout(io.StringIO()) as output:
                 harness.main()
                 harness.main()
+                harness.main()
+            self.assertIn("VERIFICATION BLOCKED", output.getvalue())
+            self.assertNotIn("FAILED", output.getvalue())
             self.assertEqual(len(attempts), 2)
             self.assertIn("Vitest missing", propose.call_args.args)
