@@ -123,22 +123,37 @@ class Terminal:
             return
         labels = {"title": "Title", "owner": "Owner", "dependsOn": "Depends on",
                   "specification": "Specification", "acceptance": "Acceptance", "outOfScope": "Out of scope"}
-        rows = []
-        for field in [*labels, *(name for name in ticket if name not in labels and name != "id")]:
+        accent = TICKET_STATUS_STYLES.get(state, "white")
+        metadata = Table.grid(padding=(0, 2))
+        metadata.add_column(style="dim")
+        metadata.add_column()
+        for field in ("title", "owner", "dependsOn"):
+            if field in ticket:
+                value = ticket[field]
+                if isinstance(value, list):
+                    value = ", ".join(map(str, value)) or "None"
+                metadata.add_row(labels[field], Text(clean(str(value))))
+        blocks = [metadata]
+        prose_fields = [field for field in labels if field not in ("title", "owner", "dependsOn")]
+        prose_fields.extend(field for field in ticket if field not in labels and field != "id")
+        for field in prose_fields:
             if field not in ticket:
                 continue
             value = ticket[field]
             if isinstance(value, list):
-                value = "\n".join(
-                    "- " + (" · ".join(f"{part.capitalize()}: {text}" for part, text in item.items())
-                            if isinstance(item, dict) else str(item))
-                    for item in value
-                ) or "None"
-            elif not isinstance(value, str):
-                value = json.dumps(value, ensure_ascii=False)
-            rows.append((labels.get(field, field), value))
-        self.sections(title, [("Ticket details", rows)],
-                      accent=TICKET_STATUS_STYLES.get(state, "white"))
+                items = []
+                for item in value:
+                    if isinstance(item, dict):
+                        item = "\n\n".join(f"**{part.capitalize()}** {text}" for part, text in item.items())
+                    items.append("- " + str(item).replace("\n", "\n  "))
+                content = Markdown(clean("\n".join(items) or "None"))
+            elif isinstance(value, str):
+                content = Markdown(clean(value))
+            else:
+                content = Text(clean(json.dumps(value, ensure_ascii=False, indent=2)))
+            blocks.extend([Text(), Text(clean(labels.get(field, field)), style=f"bold {accent}"), content])
+        self.console.print(Panel(Group(*blocks), title=Text(clean(title), style="bold"),
+                                 title_align="left", border_style=accent, padding=(0, 1)))
 
     def json_document(self, title, value):
         document = json.dumps(value, indent=2, ensure_ascii=False)
