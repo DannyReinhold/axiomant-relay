@@ -338,3 +338,34 @@ class ExecutionApprovalTest(unittest.TestCase):
                 harness.main()
             self.assertEqual(len(attempts), 2)
             propose.assert_called_once()
+
+    def test_project_settings_and_role_models_survive_restart(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = Path(temp_dir).resolve()
+            harness.current_repository(repo)
+            cmdline = ["harness.py", "--repository", str(repo), "--model", "local-qwen4", "--plain"]
+            captures = []
+
+            def planner(agent, role, context, tools, **options):
+                captures.append((agent.model, agent.thinking_level, agent.model_profile("planner"),
+                                 agent.model_profile("coder"), agent.model_profile("planner-compaction")))
+                return "Planned."
+
+            with patch.dict(os.environ, {"RELAY_MODEL_ENDPOINT": "http://127.0.0.1:8080/v1/chat/completions",
+                                         "TEST_PROVIDER_KEY": "test-key-not-for-storage"}), patch(
+                "sys.argv", cmdline
+            ), patch.object(harness.Agent, "run", autospec=True, side_effect=planner), patch(
+                "builtins.input", side_effect=[
+                    "/model add remote review-model https://example.com/v1/chat/completions TEST_PROVIDER_KEY",
+                    "/role planner remote", "/settings set thinking medium", "/quit",
+                    "Help me plan", "/quit",
+                ],
+            ), contextlib.redirect_stdout(io.StringIO()) as output:
+                harness.main()
+                harness.main()
+            self.assertEqual(captures, [("local-qwen4", "medium", "remote", None, "remote")])
+            self.assertIn("Get started", output.getvalue())
+            self.assertIn("/model", output.getvalue())
+            saved = (repo / ".git" / "axiomant-harness" / "settings.json").read_text(encoding="utf-8")
+            self.assertIn("TEST_PROVIDER_KEY", saved)
+            self.assertNotIn("test-key-not-for-storage", saved)
