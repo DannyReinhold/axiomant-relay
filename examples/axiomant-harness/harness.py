@@ -4,6 +4,7 @@
 import argparse
 from datetime import datetime, timezone
 from difflib import unified_diff
+from hashlib import sha256
 from http.client import HTTPException
 import json
 import os
@@ -128,6 +129,19 @@ def npm_verifier(arguments):
     return PurePosixPath(arguments[0]).name in ("npm", "npx")
 
 
+def npm_download_choice(reason):
+    return {
+        "question": verifier_blocker_message(reason) + "\n\n"
+                    "The dependency preparation container would download the project’s declared npm dependencies. "
+                    "Package names and version requests, including transitive dependencies, may be sent to "
+                    "registry.npmjs.org or package URLs from the dependency metadata. "
+                    "Package installation scripts are disabled. The tests still run offline.",
+        "options": ["Allow network access once for npm dependency preparation and retry the saved check",
+                    "Keep verification paused"],
+        "action": "prepare_npm_dependencies",
+    }
+
+
 def npm_cache_directory():
     configured = os.environ.get("npm_config_cache") or os.environ.get("NPM_CONFIG_CACHE")
     app_data = os.environ.get("LOCALAPPDATA")
@@ -143,6 +157,7 @@ class Workspace:
         self.path = path
         self.image = image
         self.verification = verification
+        self.allow_npm_download = False
 
     def git(self, *args, data=None):
         return command(["git", "-C", str(self.path), *args], data=data)
@@ -178,35 +193,56 @@ class Workspace:
         manifest = self.path / "package.json"
         if not manifest.is_file() or manifest.is_symlink() or not npm_verifier(self.verification):
             return None
-        cache = npm_cache_directory()
-        if cache is None:
-            return None
+        download = self.allow_npm_download
+        self.allow_npm_download = False
         if not self.image or not IMAGE_REFERENCE.fullmatch(self.image):
             raise VerificationEnvironmentError("npm provisioning requires a valid base image")
+        files = {manifest.name: manifest.read_bytes()}
+        installer = "install"
+        for name in ("npm-shrinkwrap.json", "package-lock.json"):
+            lock = self.path / name
+            if lock.is_file() and not lock.is_symlink():
+                files[name] = lock.read_bytes()
+                installer = "ci"
+                break
+        digest = sha256(self.image.encode())
+        for name, content in files.items():
+            digest.update(name.encode() + b"\0" + content + b"\0")
+        prepared = "relay-npm-dependencies:" + digest.hexdigest()
+        cache = npm_cache_directory()
+        try:
+            existing = subprocess.run(["docker", "image", "inspect", prepared], capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise VerificationEnvironmentError(f"Could not inspect prepared npm dependencies: {error}") from error
+        if existing.returncode == 0:
+            return prepared
+        if not download and cache is None:
+            return None
+        if download:
+            # Only the operator's numbered decision selects this branch. No source tree or npm credentials enter the build.
+            mount = ""
+            npm_args = "--registry=https://registry.npmjs.org"
+            build_args = ["--network", "default", "--tag", prepared]
+        else:
+            mount = "--mount=type=bind,from=npm_cache,target=/relay-npm-cache/_cacache "
+            npm_args = "--offline --cache=/relay-npm-cache"
+            build_args = ["--network", "none", "--build-context", f"npm_cache={cache}"]
         with tempfile.TemporaryDirectory(prefix="relay-npm-") as directory:
             context = Path(directory)
-            (context / manifest.name).write_bytes(manifest.read_bytes())
-            installer = "install"
-            for name in ("npm-shrinkwrap.json", "package-lock.json"):
-                lock = self.path / name
-                if lock.is_file() and not lock.is_symlink():
-                    (context / name).write_bytes(lock.read_bytes())
-                    installer = "ci"
-                    break
+            for name, content in files.items():
+                (context / name).write_bytes(content)
             (context / "Dockerfile").write_text(
                 f"FROM {self.image}\n"
                 "WORKDIR /relay-dependencies\n"
                 "COPY *.json ./\n"
-                "RUN --mount=type=bind,from=npm_cache,target=/relay-npm-cache/_cacache "
-                f"npm {installer} --offline --cache=/relay-npm-cache --include=dev "
+                f"RUN {mount}npm {installer} {npm_args} --include=dev "
                 "--ignore-scripts --no-audit --no-fund && mkdir -p node_modules\n",
                 encoding="utf-8",
             )
             image_id = context / "image-id"
             try:
                 build = subprocess.run(
-                    ["docker", "build", "--network", "none", "--build-context", f"npm_cache={cache}",
-                     "--iidfile", str(image_id), str(context)],
+                    ["docker", "build", *build_args, "--iidfile", str(image_id), str(context)],
                     capture_output=True, timeout=300, encoding="utf-8", errors="replace",
                 )
             except (OSError, subprocess.TimeoutExpired) as error:
@@ -1331,6 +1367,10 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         stage = state["recoveryStage"]
         role = "test-engineer" if stage in ("test-engineer", "test-repair") else stage
         environment_blocked = escalation["source"] == "verification-environment"
+        can_prepare_npm = (environment_blocked and npm_verifier(verification["command"])
+                           and (workspace.path / "package.json").is_file()
+                           and bool(re.search(r"\b(?:ENOTCACHED|EAI_AGAIN|ENOTFOUND|ENETUNREACH)\b",
+                                              escalation["findings"])))
         destinations = {} if environment_blocked or state.get("plannerRecoveryUsed") else {role: stage}
         if "coder" in destinations and not direct and owner.get("tests"):
             destinations["test-engineer"] = "test-repair"
@@ -1375,7 +1415,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             path = validate_additional_write_path(path, ticket["owner"], project["owners"],
                                                   state.get("approvedImplementationFiles", []))
             choice.update(operator_choice(reason, json.dumps([f"Grant write access to {path} and resume"])))
-            choice["writePath"] = path
+            choice.update(action="grant_write_path", writePath=path)
             return "Operator path approval requested"
 
         stop_after = ("submit_recovery", "ask_operator")
@@ -1386,11 +1426,24 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                      "path", "reason"), request_path,
             )
             stop_after += ("request_write_path",)
+        if can_prepare_npm:
+            def request_npm_download():
+                choice.update(npm_download_choice(escalation["findings"]))
+                return "Operator approval requested for npm dependency preparation"
+
+            tools["request_npm_download"] = (
+                tool("request_npm_download", "Request one-time operator approval to download the npm dependencies "
+                     "missing from the offline preparation cache, then retry the saved check."),
+                request_npm_download,
+            )
+            stop_after += ("request_npm_download",)
         try:
             agent.run("planner-recovery", recovery_context, tools, stop_after=stop_after)
         except ModelError as error:
             verdict.update(decision="operator", guidance=f"Planner could not decide: {error}")
-        if choice and not verdict:
+        if can_prepare_npm and not choice and not state.get("operatorResponse"):
+            choice = npm_download_choice(escalation["findings"])
+        if choice:
             advance("operator-decision", operatorDecision=choice, operatorResponse=None)
             agent.event("planner-recovery", "workflow.operator_decision_requested", {**run_info, **choice})
             raise PlannerEscalation(choice["question"])
@@ -1977,7 +2030,7 @@ def run_project(args, repository, parser):
             agent.event("harness", "execution.approved", {"ticket": key, "base": base, **proposal})
             return proposal
 
-        def execute(ticket, *, scope_confirmed=False):
+        def execute(ticket, *, scope_confirmed=False, allow_npm_download=False):
             nonlocal base
             detail = ticket_execution_status().get(ticket["id"], {})
             if detail.get("nextStage") == "operator-decision":
@@ -1994,6 +2047,7 @@ def run_project(args, repository, parser):
                 current_workspace = Workspace(path, proposal["image"], proposal["verificationCommand"])
             elif not args.image:
                 raise ValueError("Configure a trusted verification image with --image")
+            current_workspace.allow_npm_download = allow_npm_download
             if ticket.get("owner") not in current_project["owners"]:
                 raise ValueError("Ticket owner is missing from the project configuration")
             workspace.git("reset", "--hard", base)
@@ -2427,17 +2481,29 @@ def run_project(args, repository, parser):
             if choice:
                 response = choice_response(choice, line)
                 agent.event("operator", "operator.decision_answered", {"ticket": choice_key, **response})
-                if choice_key and choice.get("writePath") and response.get("selectedOption") == 1:
+                approved_action = choice.get("action") if response.get("selectedOption") == 1 else None
+                if choice_key and choice.get("writePath") and response.get("selectedOption") == 1 and (
+                    approved_action in (None, "grant_write_path")
+                ):
                     handle_path_approval(choice_key, choice["writePath"], confirmed=True)
                     continue
                 if choice_key:
                     ticket = drafts[choice_key]
                     progress = workflow_checkpoints[choice_key]["workflow"]
-                    progress.update(stage="planner-recovery", operatorResponse=response)
+                    if choice.get("action") == "prepare_npm_dependencies" and response.get("selectedOption") == 2:
+                        progress.update(stage="verification-blocked", operatorResponse=None)
+                        save_state()
+                        agent.terminal.status("Verification paused", "No network access was granted.", style="yellow")
+                        continue
+                    download = approved_action == "prepare_npm_dependencies" and (
+                        progress["escalation"]["source"] == "verification-environment"
+                    )
+                    progress.update(stage="verification-blocked" if download else "planner-recovery",
+                                    operatorResponse=None if download else response)
                     save_state()
                     displayed_choice = None
                     try:
-                        execute(ticket, scope_confirmed=True)
+                        execute(ticket, scope_confirmed=True, allow_npm_download=download)
                     except (KeyboardInterrupt, EOFError):
                         record_outcome(ticket, "cancelled", "Recovery interrupted")
                         workspace.git("reset", "--hard", base)
