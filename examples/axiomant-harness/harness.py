@@ -1060,7 +1060,7 @@ def legacy_recovery_stage(workflow):
     findings = escalation["findings"].lower()
     if (escalation["source"] == "test-reviewer" and workflow.get("redGate")
             and not workflow.get("dependencyReviewRetried") and "package.json" in findings
-            and "network disabled" in findings and "dependency" in findings):
+            and "network disabled" in findings):
         return "test-reviewer"
     if workflow.get("plannerRecoveryUsed"):
         return None
