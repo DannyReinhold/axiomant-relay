@@ -245,7 +245,10 @@ class ExecutionApprovalTest(unittest.TestCase):
                     workspace.git("add", "index.html")
                     workspace.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Scaffold")
                     head = workspace.git("rev-parse", "HEAD").strip()
-                    save_checkpoint({"stage": "planner-escalation", "head": head, "plannerRecoveryUsed": True,
+                    save_checkpoint({"stage": "operator-decision", "head": head, "plannerRecoveryUsed": True,
+                                     "operatorDecision": {"question": "CI file denied",
+                                                          "options": [f"Grant write access to {filename} and resume"],
+                                                          "writePath": filename},
                                      "escalation": {"source": "reviewer", "findings": "CI file denied"}})
                     raise harness.PlannerEscalation("CI file denied")
                 self.assertEqual(resume["stage"], "coder")
@@ -261,8 +264,8 @@ class ExecutionApprovalTest(unittest.TestCase):
             ), patch("harness.propose_execution", return_value=PLAN) as propose, patch(
                 "harness.implementation", side_effect=implement
             ), patch("builtins.input", side_effect=[
-                f"/approve {key}", "", f"/allow-path {key} {filename}", "", "/quit",
-                f"/allow-path {key} {filename}", "yes", "/quit",
+                f"/approve {key}", "", f"/allow-path {key} {filename}", "n", "/quit",
+                "1", "/quit",
             ]), contextlib.redirect_stdout(io.StringIO()):
                 harness.main()
                 self.assertEqual(len(attempts), 1)
@@ -405,6 +408,10 @@ class ExecutionApprovalTest(unittest.TestCase):
                     save_checkpoint({"stage": "verification-blocked", "head": head, "recoveryStage": "test-gate",
                                      "escalation": {"source": "verification-environment", "findings": "Vitest missing"}})
                     raise harness.PlannerEscalation("Vitest missing")
+                if len(attempts) == 2:
+                    self.assertEqual(workspace.image, PLAN["image"])
+                    self.assertEqual(resume["approvedImplementationFiles"], ["package.json"])
+                    raise harness.PlannerEscalation("Still missing Vitest")
                 self.assertEqual(workspace.image, "vitest-offline:1")
                 self.assertEqual(resume["recoveryStage"], "test-gate")
                 self.assertEqual(resume["approvedImplementationFiles"], ["package.json"])
@@ -420,7 +427,7 @@ class ExecutionApprovalTest(unittest.TestCase):
                 "harness.implementation", side_effect=implement
             ), patch("builtins.input", side_effect=[
                 f"/approve {key}", "", "/quit",
-                f"/approve {key}", f"/allow-path {key} package.json", "yes", "/quit",
+                f"/approve {key}", f"/allow-path {key} package.json", "", "/quit",
                 f"/approve {key}", "", "/quit",
             ]), contextlib.redirect_stdout(io.StringIO()) as output:
                 harness.main()
@@ -431,5 +438,5 @@ class ExecutionApprovalTest(unittest.TestCase):
             self.assertIn("Path approved", output.getvalue())
             self.assertIn("VERIFICATION BLOCKED", output.getvalue())
             self.assertNotIn("FAILED", output.getvalue())
-            self.assertEqual(len(attempts), 2)
+            self.assertEqual(len(attempts), 3)
             self.assertIn("Vitest missing", propose.call_args.args)
