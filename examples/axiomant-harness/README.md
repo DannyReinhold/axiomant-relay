@@ -408,3 +408,12 @@ Planner decision are retained. The selected role continues under the existing
 write scope, and the normal gates and reviews still apply. An existing
 checkpoint paused solely because its repair budget ran out can be resumed
 with `/approve ID` to take this recovery path.
+
+Use `/project PATH` to switch the active project, or `/project` to display
+its directory. Relative paths start at the active project, and paths with
+spaces can be quoted. The directory must exist. The harness uses its Git
+root or initializes Git there if it is outside an existing repository.
+Each project resumes its own drafts, history, checkpoints and results
+from its Git directory. At startup, the current directory selects the
+project unless `--repository` is set. Startup overrides such as `--out`
+and `--project` belong to the initial project for that invocation.

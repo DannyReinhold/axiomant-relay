@@ -182,3 +182,44 @@ class ExecutionApprovalTest(unittest.TestCase):
                 harness.main()
                 harness.main()
             request.assert_called_once()
+
+    def test_project_switch_uses_each_repositories_session_and_working_directory(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            first = (Path(temp_dir) / "first").resolve()
+            second = (Path(temp_dir) / "second project").resolve()
+            first.mkdir()
+            second.mkdir()
+            before = Path.cwd()
+            first_ticket = {"id": "FIRST", "owner": "game", "title": "First project ticket"}
+
+            def initialise():
+                harness.current_repository(first)
+                session = first / ".git" / "axiomant-harness"
+                session.mkdir()
+                (session / "state.json").write_text(json.dumps({"drafts": {"FIRST": first_ticket}}),
+                                                    encoding="utf-8")
+
+            initialise()
+
+            def planner(agent, workspace, base, project, history, drafts, memory, **options):
+                self.assertEqual(Path.cwd(), second)
+                self.assertEqual(drafts, {})
+                drafts["SECOND"] = {"id": "SECOND", "owner": "game", "title": "Second project ticket"}
+                return "Drafted."
+
+            cmdline = ["harness.py", "--repository", str(first), "--model", "fixture", "--plain"]
+            with patch.dict(os.environ, {"RELAY_MODEL_ENDPOINT": "http://127.0.0.1:1"}), patch(
+                "sys.argv", cmdline
+            ), patch("harness.plan", side_effect=planner), patch("harness.implementation") as impl, patch(
+                "builtins.input", side_effect=[
+                    '/project "../second project"', "/approve FIRST", "Plan second", "/project ../first",
+                    "/approve SECOND", "/show FIRST", '/project "../second project"', "/show SECOND", "/quit",
+                ],
+            ), contextlib.redirect_stdout(io.StringIO()) as output:
+                harness.main()
+
+            impl.assert_not_called()
+            self.assertEqual(Path.cwd(), before)
+            self.assertEqual(output.getvalue().count("Ticket not found"), 2)
+            self.assertIn("First project ticket", output.getvalue())
+            self.assertIn("Second project ticket", output.getvalue())

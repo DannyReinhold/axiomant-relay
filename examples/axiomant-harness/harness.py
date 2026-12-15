@@ -52,6 +52,7 @@ CHAT_HELP = [
         ("/apply [ID]", "Bring the latest saved ticket files into the project working tree"),
     ]),
     ("Session", [
+        ("/project [PATH]", "Show or switch the active project directory"),
         ("/status", "View session and execution settings"),
         ("/thinking LEVEL", "Set effort: none, low, medium, high or provider"),
         ("/retry", "Retry the last failed planning request"),
@@ -1386,6 +1387,33 @@ def main():
         parser.error("--context-window must leave at least 1024 input tokens after --response-reserve")
     if args.model_timeout is not None and args.model_timeout <= 0:
         parser.error("--model-timeout must be positive")
+    original_directory = Path.cwd()
+    for name in ("repository", "project", "out", "ticket"):
+        value = getattr(args, name)
+        if value is not None:
+            setattr(args, name, value.resolve())
+    try:
+        repository = (args.repository or original_directory).resolve(strict=True)
+        if args.repository is None:
+            repository = current_repository(repository)
+        else:
+            repository = Path(command(["git", "-C", str(repository), "rev-parse", "--show-toplevel"]).strip()).resolve()
+    except (OSError, subprocess.SubprocessError) as error:
+        parser.error(f"Cannot open or initialize project repository: {error}")
+
+    sessions = {repository: args}
+    try:
+        while repository is not None:
+            options = sessions.setdefault(repository, argparse.Namespace(
+                **{**vars(args), "repository": repository, "project": None, "out": None, "base": None, "ticket": None}
+            ))
+            os.chdir(repository)
+            repository = run_project(options, repository, parser)
+    finally:
+        os.chdir(original_directory)
+
+
+def run_project(args, repository, parser):
     project = json.loads(args.project.read_text(encoding="utf-8")) if args.project else None
     if args.project and (not isinstance(project, dict) or not isinstance(project.get("owners"), dict)
                          or not project["owners"]):
@@ -1396,12 +1424,6 @@ def main():
         parser.error("verificationCommand must be a nonempty list of nonblank arguments")
     if args.ticket and not project:
         parser.error("--ticket requires --project with execution settings")
-    repository = (args.repository or Path.cwd()).resolve(strict=True)
-    if args.repository is None:
-        try:
-            repository = current_repository(repository)
-        except subprocess.CalledProcessError as error:
-            parser.error(f"Cannot open or initialize Git in {repository}: {error.stderr.strip()}")
     if args.base and not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", args.base):
         parser.error("--base requires a full commit ID")
     if args.out is None:
@@ -1688,6 +1710,7 @@ def main():
               f"Context: {args.context_window:,} tokens. Response limit: {args.response_reserve:,} tokens. "
               f"Thinking: {agent.thinking_level} ({agent.reasoning_budget if agent.reasoning_budget is not None else 'provider budget'}). "
               f"Trace: {agent.trace}", flush=True)
+        agent.terminal.status("Project directory", str(repository))
         if project is None:
             print("Open project. Describe what you want to build. /approve proposes execution settings for confirmation.")
         else:
@@ -1709,7 +1732,7 @@ def main():
             if line.startswith("/"):
                 action, *arguments = line.split()
                 commands_with_id = {"/approve", "/show"}
-                commands_with_argument = commands_with_id | {"/thinking", "/apply"}
+                commands_with_argument = commands_with_id | {"/thinking", "/apply", "/project"}
                 commands_without_arguments = {"/help", "/tickets", "/drafts", "/status", "/retry", "/quit"}
                 if action not in commands_with_argument | commands_without_arguments:
                     agent.terminal.status("Unknown command", "Use /help to see available commands.", style="yellow")
@@ -1735,6 +1758,26 @@ def main():
                         apply_ticket_snapshot(*arguments)
                     except (KeyError, ValueError, OSError, subprocess.SubprocessError) as error:
                         agent.terminal.result("Apply snapshot", "FAILED", str(error), accent="red")
+                    continue
+                if action == "/project":
+                    target = line[len(action):].strip()
+                    if not target:
+                        agent.terminal.status("Project directory", str(repository))
+                        continue
+                    if len(target) >= 2 and target[0] == target[-1] and target[0] in ('"', "'"):
+                        target = target[1:-1]
+                    try:
+                        directory = Path(target).expanduser().resolve(strict=True)
+                        if not directory.is_dir():
+                            raise ValueError("Choose a project directory.")
+                        selected = current_repository(directory).resolve()
+                    except (ValueError, OSError, subprocess.SubprocessError) as error:
+                        agent.terminal.result("Project switch", "FAILED", str(error), accent="red")
+                        continue
+                    if selected != repository:
+                        save_state()
+                        return selected
+                    agent.terminal.status("Project directory", str(repository))
                     continue
                 if action == "/quit":
                     break
