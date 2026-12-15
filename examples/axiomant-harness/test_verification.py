@@ -1,4 +1,5 @@
 import subprocess
+import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
@@ -52,6 +53,46 @@ class VerificationTest(unittest.TestCase):
         with patch("harness.subprocess.run", return_value=result):
             with self.assertRaisesRegex(VerificationEnvironmentError, "Offline verification dependencies"):
                 self.workspace.verify()
+
+    def test_npm_manifest_is_prepared_separately_and_tests_run_offline(self):
+        for locked in (False, True):
+            with self.subTest(locked=locked), tempfile.TemporaryDirectory() as directory:
+                project = Path(directory)
+                (project / "package.json").write_text('{"devDependencies":{"vitest":"2.0.5"}}', encoding="utf-8")
+                if locked:
+                    (project / "package-lock.json").write_text("{}", encoding="utf-8")
+                (project / ".npmrc").write_text("project configuration", encoding="utf-8")
+                workspace = Workspace(project, "node:20", ["npx", "vitest", "run", "tests/engine.test.ts"])
+
+                def docker(args, **options):
+                    if args[1] == "build":
+                        context = Path(args[-1])
+                        expected = {"package.json", "Dockerfile"}
+                        if locked:
+                            expected.add("package-lock.json")
+                        self.assertEqual({path.name for path in context.iterdir()}, expected)
+                        dockerfile = (context / "Dockerfile").read_text(encoding="utf-8")
+                        installer = "ci" if locked else "install"
+                        self.assertIn("from=npm_cache", dockerfile)
+                        self.assertIn(f"npm {installer} --offline", dockerfile)
+                        self.assertIn("--ignore-scripts", dockerfile)
+                        self.assertEqual(args[args.index("--network") + 1], "none")
+                        self.assertEqual(args[args.index("--build-context") + 1], f"npm_cache={project}")
+                        Path(args[args.index("--iidfile") + 1]).write_text("sha256:prepared", encoding="utf-8")
+                        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+                    self.assertIn("sha256:prepared", args)
+                    self.assertEqual(args[args.index("--network") + 1], "none")
+                    script = args[args.index("-ec") + 1]
+                    self.assertIn("npm_config_offline=true", script)
+                    self.assertIn("/relay-dependencies/node_modules", script)
+                    self.assertEqual(args[-4:], workspace.verification)
+                    return subprocess.CompletedProcess(args, 1, stdout="assertion failed", stderr="")
+
+                with patch("harness.npm_cache_directory", return_value=project), patch(
+                    "harness.subprocess.run", side_effect=docker
+                ) as run:
+                    self.assertEqual(workspace.verify(), {"exitCode": 1, "log": "assertion failed"})
+                    self.assertEqual(run.call_count, 2)
 
     def test_ordinary_red_test_is_returned_to_agent(self):
         result = subprocess.CompletedProcess([], 1, stdout="assertion failed", stderr="")
