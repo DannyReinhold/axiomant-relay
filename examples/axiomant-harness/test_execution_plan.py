@@ -224,6 +224,39 @@ class ExecutionApprovalTest(unittest.TestCase):
             self.assertIn("First project ticket", output.getvalue())
             self.assertIn("Second project ticket", output.getvalue())
 
+    def test_resume_uses_checkpoint_scope_after_cached_proposal_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory).resolve()
+            harness.current_repository(repo)
+            out = repo / ".git" / "axiomant-harness"
+            out.mkdir()
+            state = out / "state.json"
+            key = TICKET["id"]
+            state.write_text(json.dumps({"drafts": {key: TICKET}}), encoding="utf-8")
+            cmdline = ["harness.py", "--repository", str(repo), "--model", "fixture", "--plain"]
+            filename = "src/engine/index.js"
+
+            def implement(agent, workspace, initial, project, ticket, *, resume, save_checkpoint):
+                if resume is None:
+                    save_checkpoint({"stage": "coder", "head": initial, "approvedImplementationFiles": [filename]})
+                    raise ValueError("first run interrupted")
+                self.assertEqual(project["owners"][ticket["owner"]]["implementation"], PLAN["implementation"])
+                self.assertEqual(resume["approvedImplementationFiles"], [filename])
+                return initial
+
+            with patch("sys.argv", cmdline), patch("harness.propose_execution", return_value=PLAN), patch(
+                "harness.implementation", side_effect=implement
+            ) as worker, patch("builtins.input", side_effect=[
+                f"/approve {key}", "", "/quit", f"/approve {key}", "/quit",
+            ]), contextlib.redirect_stdout(io.StringIO()):
+                harness.main()
+                saved = json.loads(state.read_text())
+                saved["executionPlans"][key]["settings"]["implementation"].append(filename)
+                state.write_text(json.dumps(saved), encoding="utf-8")
+                harness.main()
+            self.assertEqual(worker.call_count, 2)
+            self.assertIn(key, json.loads(state.read_text())["approved"])
+
     def test_operator_can_preapprove_one_file_for_an_unstarted_ticket(self):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory).resolve()
