@@ -85,7 +85,7 @@ class PlannerCompactionFallbackTest(unittest.TestCase):
         from harness import Agent
         self.agent = Mock()
         self.agent.messages = Agent.messages
-        self.agent.budget = ContextBudget(16000, 4096)
+        self.agent.budget = ContextBudget(16500, 4096)
         self.agent.thinking_level = "low"
         self.agent.run.return_value = "planned"
         self.history = [{"role": "operator" if i % 2 == 0 else "planner", "text": "past " * 480}
