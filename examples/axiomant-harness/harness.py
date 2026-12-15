@@ -1156,6 +1156,10 @@ def legacy_recovery_stage(workflow):
             and not workflow.get("dependencyReviewRetried") and "package.json" in findings
             and "network disabled" in findings):
         return "test-reviewer"
+    if ((workflow.get("operatorResponse") or {}).get("selectedOption") is not None
+            and not workflow.get("operatorRecoveryReopened") and workflow.get("recoveryStage")
+            and (workflow.get("plannerRecoveryDecision") or {}).get("decision") == "operator"):
+        return workflow["recoveryStage"]
     if workflow.get("plannerRecoveryUsed"):
         return None
     if escalation["findings"].startswith("Test repair budget exhausted."):
@@ -1554,7 +1558,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                            and bool(re.search(r"\b(?:ENOTCACHED|EAI_AGAIN|ENOTFOUND|ENETUNREACH)\b",
                                               escalation["findings"])))
         def pause_for_choice(choice):
-            advance("operator-decision", operatorDecision=choice, operatorResponse=None)
+            advance("operator-decision", operatorDecision=choice, operatorResponse=None, operatorRecoveryReopened=False)
             agent.event("planner-recovery", "workflow.operator_decision_requested", {**run_info, **choice})
             raise PlannerEscalation(choice["question"])
 
@@ -1566,12 +1570,17 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         if can_prepare_npm and response.get("action") != "prepare_npm_dependencies":
             pause_for_choice(npm_download_choice(escalation["findings"]))
 
-        destinations = {} if environment_blocked or state.get("plannerRecoveryUsed") else {role: stage}
+        operator_selected = response.get("selectedOption") is not None
+        can_retry = not environment_blocked and (operator_selected or not state.get("plannerRecoveryUsed"))
+        destinations = {role: stage} if can_retry else {}
         if "coder" in destinations and not direct and owner.get("tests"):
             destinations["test-engineer"] = "test-repair"
         verdict = {}
 
         def submit(decision, guidance):
+            if decision == "operator" and operator_selected and destinations:
+                raise ValueError(f"The operator already selected an option. Dispatch an available role "
+                                 f"({', '.join(destinations)}), or use ask_operator for a new decision.")
             if decision not in {*destinations, "operator"}:
                 raise ValueError(f"Choose one of {sorted(destinations)} or operator")
             if not isinstance(guidance, str) or not guidance.strip() or len(guidance) > 1600:
@@ -1659,9 +1668,9 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         agent.terminal.result("Planner", f"RETRY {verdict['decision'].upper()}", verdict["guidance"],
                               accent="yellow", markdown=True)
         destination = destinations[verdict["decision"]]
-        advance(destination, plannerRecoveryTarget=destination, feedback={
+        advance(destination, plannerRecoveryTarget=destination, operatorResponse=None, feedback={
             **(evidence or {}), "source": "plannerRecovery", "findings": escalation["findings"],
-            "plannerGuidance": verdict["guidance"],
+            "plannerGuidance": verdict["guidance"], "operatorDecision": response.get("answer"),
         })
 
     while True:
@@ -1675,7 +1684,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             legacy_stage = legacy_recovery_stage(state)
             if not legacy_stage:
                 raise PlannerEscalation(state["escalation"]["findings"])
-            advance("planner-recovery", recoveryStage=legacy_stage)
+            advance("planner-recovery", recoveryStage=legacy_stage,
+                    operatorRecoveryReopened=(state.get("operatorResponse") or {}).get("selectedOption") is not None)
         elif stage == "planner-recovery":
             recover()
         elif stage == "operator-decision":
@@ -2218,7 +2228,10 @@ def run_project(args, repository, parser):
             progress = saved["workflow"] if same_checkpoint else None
             environment_pause = progress if progress and progress["stage"] == "verification-blocked" else None
             approved_verifier = identity.get("verification")
-            if progress and legacy_recovery_stage(progress) in ("test-gate", "test-reviewer", "coder-progress-gate") and not args.image:
+            if progress and legacy_recovery_stage(progress) and (
+                legacy_recovery_stage(progress) in ("test-gate", "test-reviewer", "coder-progress-gate")
+                or (progress.get("operatorResponse") or {}).get("selectedOption") is not None
+            ) and not args.image:
                 return validated_execution_plan(
                     {**identity["project"]["owners"][ticket["owner"]], "image": approved_verifier["image"],
                      "verificationCommand": approved_verifier["command"]}, ticket, workflow=args.workflow,
