@@ -305,6 +305,34 @@ class CoderGateTest(unittest.TestCase):
         checkpoint["progressGateChecked"] = True
         self.assertIsNone(legacy_recovery_stage(checkpoint))
 
+    def test_saved_operator_option_reopens_recovery_and_dispatches_test_engineer(self):
+        checkpoint = {
+            "stage": "planner-escalation", "head": "saved-tests", "testCommit": "base",
+            "testAttempts": 3, "plannerRecoveryUsed": True, "recoveryStage": "test-engineer",
+            "escalation": {"source": "test-reviewer", "findings": "Toggle contract unclear",
+                           "verificationGate": {"exitCode": 1, "log": "Assertion failed"}},
+            "plannerRecoveryDecision": {"decision": "operator", "guidance": "Rewrite the toggle test"},
+            "operatorResponse": {"selectedOption": 1, "answer": "Test the toggle contract only"},
+        }
+
+        def run(role, context, tools, **kwargs):
+            if role == "planner-recovery":
+                self.assertEqual(context["availableRoles"], ["test-engineer"])
+                submit = tools["submit_recovery"][1]
+                with self.assertRaisesRegex(ValueError, "already selected"):
+                    submit(decision="operator", guidance="Rewrite the toggle test")
+                submit(decision="test-engineer", guidance="Rewrite the toggle test")
+            else:
+                self.assertEqual(role, "test-engineer")
+                self.assertEqual(context["feedback"]["operatorDecision"], "Test the toggle contract only")
+                raise RuntimeError("Test Engineer dispatched")
+
+        self.agent.run.side_effect = run
+        with self.assertRaisesRegex(RuntimeError, "Test Engineer dispatched"):
+            implementation(self.agent, self.workspace, "base",
+                           {"owners": {"game": {"tests": ["tests"], "implementation": ["src"]}}},
+                           {"id": "T4", "owner": "game"}, resume=checkpoint)
+
     def test_legacy_manifest_escalation_reopens_review_without_dependency_keyword(self):
         checkpoint = {
             "stage": "planner-escalation",
