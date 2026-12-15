@@ -45,3 +45,33 @@ class ThinkingLevelTest(unittest.TestCase):
         self.assertEqual(requests[2]["reasoning_effort"], "none")
         self.assertEqual(requests[2]["max_tokens"], agent.budget.reserve)
         self.assertNotIn("reasoning_effort", requests[3])
+
+    def test_role_profile_routes_the_request_without_logging_its_key(self):
+        requests = []
+        response_body = b'{"choices":[{"message":{"content":"done"}}]}'
+
+        def open_request(request, timeout):
+            requests.append((request.full_url, request.get_header("Authorization"), json.loads(request.data)))
+            response = io.BytesIO(response_body)
+            response.status = 200
+            response.headers = Message()
+            response.headers["Content-Type"] = "application/json"
+            return response
+
+        with tempfile.TemporaryDirectory() as output, patch.dict(
+            "os.environ", {"RELAY_MODEL_ENDPOINT": "http://127.0.0.1:1", "TEST_ROLE_MODEL_KEY": "role-secret"}
+        ), patch("harness.urlopen", side_effect=open_request), contextlib.redirect_stdout(io.StringIO()):
+            trace = Path(output) / "trace.jsonl"
+            agent = Agent("qwen4", trace, stream=False, plain=True, reasoning_budget=8192)
+            agent.model_profiles["review"] = {"model": "review-model", "endpoint": "https://example.com/v1/chat/completions",
+                                             "keyEnv": "TEST_ROLE_MODEL_KEY"}
+            agent.role_profiles["reviewer"] = "review"
+            body = {"model": "qwen4", "messages": [{"role": "user", "content": "question"}]}
+            agent.request("reviewer", 1, body.copy())
+            agent.request("coder", 1, body.copy())
+            self.assertNotIn("role-secret", trace.read_text(encoding="utf-8"))
+        self.assertEqual(requests[0][:2], ("https://example.com/v1/chat/completions", "Bearer role-secret"))
+        self.assertEqual(requests[0][2]["model"], "review-model")
+        self.assertNotIn("thinking_budget_tokens", requests[0][2])
+        self.assertEqual(requests[1][0], "http://127.0.0.1:1")
+        self.assertEqual(requests[1][2]["model"], "qwen4")
