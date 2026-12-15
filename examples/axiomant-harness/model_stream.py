@@ -5,7 +5,7 @@ import math
 import threading
 import time
 
-from terminal import Terminal
+from terminal import Terminal, clean
 
 
 class ModelError(RuntimeError):
@@ -101,8 +101,10 @@ def read_stream(response, progress, *, stop_on_repetition=False):
 
 
 class Progress:
-    def __init__(self, label, interval, show_reasoning, on_first, terminal=None, *, prompt_chars=None, prompt_estimate=None, input_limit=None):
+    def __init__(self, label, interval, show_reasoning, on_first, terminal=None, *,
+                 prompt_chars=None, prompt_estimate=None, input_limit=None, model=None):
         self.label = label
+        self.model = clean(model) if model else None
         self.interval = interval
         self.show_reasoning = show_reasoning
         self.on_first = on_first
@@ -124,7 +126,7 @@ class Progress:
         self.stop = threading.Event()
 
     def __enter__(self):
-        self.terminal.status(self.label, "request sent")
+        self.terminal.status(self.label, f"request sent · {self.model}" if self.model else "request sent")
         self.terminal.begin(self.footer(self.started))
         self.thread = threading.Thread(target=self.heartbeat, daemon=True)
         self.thread.start()
@@ -188,7 +190,10 @@ class Progress:
         return metrics
 
     def footer(self, now):
-        columns = [self.label, f"{now - self.started:.0f}s"]
+        columns = [self.label]
+        if self.model:
+            columns.append(self.model)
+        columns.append(f"{now - self.started:.0f}s")
         usage = self.usage if isinstance(self.usage, dict) else {}
         if isinstance(usage.get("prompt_tokens"), int):
             columns.append(f"ctx {usage['prompt_tokens']:,} tok")
