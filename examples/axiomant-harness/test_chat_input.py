@@ -6,6 +6,7 @@ from unittest.mock import patch
 from chat_input import ChatInput, PromptSession, clipboard_image, prompt_bindings
 from context_budget import ContextBudget, redact_images
 from harness import Agent
+from model_stream import Progress
 
 
 class ChatInputTest(unittest.TestCase):
@@ -33,6 +34,18 @@ class ChatInputTest(unittest.TestCase):
         self.assertNotIn(encoded, str(redacted))
         budget = ContextBudget(16000, 4000)
         self.assertLess(budget.estimate(messages), budget.input_limit)
+
+    def test_status_uses_current_planner_model_and_active_role_model(self):
+        agent = Agent("startup-model", None, plain=True)
+        agent.model_profiles = {"planner": {"model": "qwen/planner"}, "test": {"model": "qwen/test"}}
+        chat = ChatInput(model_name=lambda: agent.model_for("planner"))
+        self.assertIn("Model: startup-model", chat.toolbar())
+        agent.default_profile = "planner"
+        agent.role_profiles["test-engineer"] = "test"
+        self.assertIn("Model: qwen/planner", chat.toolbar())
+        progress = Progress("test-engineer #1", 10, True, lambda _: None,
+                            model=agent.model_for("test-engineer"))
+        self.assertIn("test-engineer #1 | qwen/test |", progress.footer(progress.started))
 
     def test_paste_keeps_existing_screenshot_if_clipboard_has_no_image(self):
         chat = ChatInput()
