@@ -9,6 +9,17 @@ IMAGE_REFERENCE = re.compile(
 WINDOWS_DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?", re.IGNORECASE)
 
 
+def validate_write_path(path, key="write"):
+    if not isinstance(path, str) or not path or len(path) > 240:
+        raise ValueError(f"Invalid {key} path")
+    parts = path.split("/")
+    if any(not part or part in (".", "..") or part.casefold() == ".git"
+           or part.endswith((".", " ")) or WINDOWS_DEVICE.fullmatch(part)
+           or re.search(r'[\\:*?"<>|\x00-\x1f\x7f-\x9f]', part) for part in parts):
+        raise ValueError(f"Unsafe {key} path")
+    return path
+
+
 def validated_execution_plan(value, ticket, image_override=None, *, workflow="classic"):
     if not isinstance(value, dict):
         raise ValueError("Execution proposal must be a JSON object")
@@ -19,14 +30,7 @@ def validated_execution_plan(value, ticket, image_override=None, *, workflow="cl
             raise ValueError(f"{key} must be a list of repository-relative paths")
         result = []
         for path in raw:
-            if not isinstance(path, str) or not path or len(path) > 240:
-                raise ValueError(f"Invalid {key} path")
-            parts = path.split("/")
-            if any(not part or part in (".", "..") or part.casefold() == ".git"
-                   or part.endswith((".", " ")) or WINDOWS_DEVICE.fullmatch(part)
-                   or re.search(r'[\\:*?"<>|\x00-\x1f\x7f-\x9f]', part) for part in parts):
-                raise ValueError(f"Unsafe {key} path")
-            result.append(path)
+            result.append(validate_write_path(path, key))
         return list(dict.fromkeys(result))
 
     implementation = paths("implementation")
