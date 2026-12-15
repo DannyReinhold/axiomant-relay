@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
-from harness import ModelError, PlannerEscalation, VerificationEnvironmentError, Workspace, gate_context, implementation, legacy_recovery_stage
+from harness import CoderProgressEscalation, ModelError, PlannerEscalation, VerificationEnvironmentError, Workspace, gate_context, implementation, legacy_recovery_stage
 
 
 class VerificationTest(unittest.TestCase):
@@ -251,6 +251,28 @@ class CoderGateTest(unittest.TestCase):
         self.assertNotIn("operatorQuestion", saved[-1]["escalation"])
         self.assertEqual(saved[-1]["head"], head)
         self.assertEqual([call.args[0] for call in self.agent.run.call_args_list], ["test-engineer", "planner-recovery"])
+
+    def test_coder_progress_escalation_preserves_snapshot_and_runs_recovery(self):
+        checkpoint = {"stage": "coder", "head": "saved-tests", "testCommit": "saved-tests",
+                      "feedback": "", "coderAttempts": 0}
+        self.workspace.git.return_value = "coder-snapshot"
+        self.workspace.git.side_effect = None
+        saved = []
+
+        def run(role, context, tools, **kwargs):
+            if role == "coder":
+                raise CoderProgressEscalation("Coder used all calls.")
+            self.assertEqual(role, "planner-recovery")
+            self.assertEqual(context["commit"], "coder-snapshot")
+            tools["submit_recovery"][1](decision="operator", guidance="Review Coder progress.")
+
+        self.agent.run.side_effect = run
+        with self.assertRaisesRegex(PlannerEscalation, "Review Coder progress"):
+            implementation(self.agent, self.workspace, "base",
+                           {"owners": {"game": {"tests": ["tests"], "implementation": ["src"]}}},
+                           {"id": "T2", "owner": "game"}, resume=checkpoint, save_checkpoint=saved.append)
+        self.assertEqual(saved[0]["stage"], "planner-recovery")
+        self.assertEqual(saved[0]["head"], "coder-snapshot")
 
     def test_legacy_manifest_escalation_reopens_review_without_dependency_keyword(self):
         checkpoint = {
