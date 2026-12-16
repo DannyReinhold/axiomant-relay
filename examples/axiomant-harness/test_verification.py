@@ -442,7 +442,10 @@ class CoderGateTest(unittest.TestCase):
                 {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}},
                 {"id": "TICKET-1", "owner": "game"})
 
-        def interrupted(role, context, tools, *, on_call_limit, **options):
+        def interrupted(role, context, tools, *, on_call_limit=None, **options):
+            if role == "progress-reviewer":
+                tools["submit_progress_verdict"][1](decision="continue", findings="Staged work is progressing.")
+                return
             self.assertIsNone(on_call_limit([], 6))
             raise ModelError("test-engineer used all 30 model calls")
 
@@ -538,7 +541,7 @@ class CoderGateTest(unittest.TestCase):
                                         save_checkpoint=saved.append), "commit")
         calls = self.agent.run.call_args_list
         self.assertEqual([call.args[0] for call in calls], ["coder", "coder"])
-        self.assertNotIn("on_call_limit", calls[0].kwargs)
+        self.assertIn("on_call_limit", calls[0].kwargs)
         self.assertEqual(calls[1].args[1]["feedback"]["log"], "artifact missing")
         self.assertEqual(saved[-1]["stage"], "complete")
         gate_events = [call.args[2] for call in self.agent.event.call_args_list

@@ -241,10 +241,10 @@ file, submit an exact text fragment that occurs once. The harness generates
 the diff and applies the same path gate as for `apply_patch`. Use
 `read_file_lines` to fetch the lines around a specific failure. The harness
 requests disabled thinking where supported and limits recovery edits to
-1800 UTF-8 bytes (1200 for `append_test`, which allows 4096 in regular calls). After a successful recovery the role
+1800 UTF-8 bytes (1200 for `append_test`, which allows 8192 in regular calls). After a successful recovery the role
 continues with its normal tools. Up to three separated recoveries are possible
 within the role's turn limit. A second consecutive truncation stops the
-attempt, with progress review available for the Coder. Earlier completed
+attempt unless a progress review authorizes continuation. Earlier completed
 tool calls remain in effect during recovery. The trace records up to 800
 characters from each text channel when a model request fails or is cancelled.
 For long Node TAP verification logs, the next role receives a summary of the
@@ -292,15 +292,12 @@ save the findings, commit and gate evidence for the Planner. Ask the Planner
 to revise the escalated ticket in chat. The unchanged ticket stays paused.
 
 
-When the Coder reaches its call budget or cannot recover from a truncated
-response, a read-only progress reviewer checks
-the current staged diff and up to five recent call summaries. It decides
-whether the Coder remains on track and records an observation. It does not
-propose a fix or issue the final verdict. Approval grants one extension of
-up to six calls in the same Coder context. If the review escalates, is
-unavailable, or the extension runs out, the harness preserves staged changes
-as an unfinished checkpoint for the Planner. Final acceptance still requires
-the regular gate and final review.
+When a writer reaches its call interval, a read-only progress reviewer checks
+staged changes and recent tool outcomes. The harness grants up to six calls
+per approved extension with a configurable ceiling. Unfinished work is kept
+in a checkpoint. The Planner can dispatch a focused recovery under the
+approved write scope. The operator chooses when the next step requires a
+decision or permission beyond that scope.
 
 
 ## Resume a chat session
@@ -460,3 +457,34 @@ in the environment before launching the Harness. The settings file and trace
 contain no API key values. Use `/model use NAME` to change the default for
 unassigned roles, `/model use startup` to restore the CLI settings as default,
 and `/role reviewer default` to remove a particular role assignment.
+
+### Ticket workflows and verification
+
+The Planner sets a ticket's kind. A setup-only `bootstrap` ticket provisions
+the project and runs a smoke or build check. A small `direct` ticket uses
+the Coder with a smoke check or an existing suite. `classic` and `repair` run
+test-first, with a reproducer for a repair. The first user-facing milestone
+should run through the normal entry point with the infrastructure it needs.
+
+For test-first execution, approve an actual test command. Common supported
+runners include Node's test runner, Vitest, pytest, unittest and Maven.
+For Node tests, use `node --test` with the relevant files or directories.
+Leave normal test summaries enabled. A structural smoke command or a run
+without test evidence does not count as a successful acceptance gate.
+In proposals, `verificationChecks` can declare optional `smoke`,
+`regression` and `quality` argument arrays. They run after the primary
+check passes. The verifier runs in the approved offline container.
+
+Test Engineers, Coders and bootstrap workers get a progress review when
+they reach their call interval. Use `--model-call-budget` for the interval
+and `--progress-extensions` for the maximum number of extra intervals per
+writer attempt. `--ticket-model-call-budget` caps requests across roles per
+ticket attempt. If the work needs a recovery decision, staged changes
+are kept and the Planner evaluates the checkpoint before involving the
+operator. Review notes marked minor or suggestion need no repair.
+
+`ticket-metrics.jsonl` contains attempt timings, tool failure rates, review
+rework, gate evidence, first implementation edit and first green verification.
+The metrics record provider costs only when the model endpoint reports them.
+An accepted user outcome records a workflow milestone. It does not measure
+when a person first used the application.

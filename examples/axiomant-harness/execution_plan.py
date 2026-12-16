@@ -2,6 +2,8 @@
 
 import re
 
+from verification_contract import acceptance_runner
+
 
 IMAGE_REFERENCE = re.compile(
     r"[a-z0-9][a-z0-9._/-]*(?::[a-zA-Z0-9_.-]+)?(?:@sha256:[0-9a-f]{64})?"
@@ -38,9 +40,10 @@ def validated_execution_plan(value, ticket, image_override=None, *, workflow="cl
     if not implementation:
         raise ValueError("The proposal needs at least one implementation path")
     bootstrap = ticket.get("kind") == "bootstrap"
+    direct = workflow == "direct" or ticket.get("kind") == "direct"
     if bootstrap and tests:
         raise ValueError("Bootstrap uses implementation paths only; set tests to an empty list")
-    if not bootstrap and not tests and workflow == "classic":
+    if not bootstrap and not tests and not direct:
         raise ValueError("The proposal needs separate test paths for a regular ticket")
 
     for implementation_path in implementation:
@@ -53,16 +56,35 @@ def validated_execution_plan(value, ticket, image_override=None, *, workflow="cl
     if not isinstance(image, str) or not IMAGE_REFERENCE.fullmatch(image):
         raise ValueError("Provide a Docker image name or digest without flags")
 
-    command = value.get("verificationCommand")
+    command = validate_command(value.get("verificationCommand"))
+    checks = value.get("verificationChecks", {})
+    if not isinstance(checks, dict) or set(checks) - {"smoke", "regression", "quality"}:
+        raise ValueError("Optional verificationChecks may contain smoke, regression and quality commands.")
+    checks = {category: validate_command(args) for category, args in checks.items()}
+    if not bootstrap and not direct and not acceptance_runner(command):
+        raise ValueError("A test-first ticket requires a test runner in verificationCommand. "
+                         "For project setup use a bootstrap ticket with a smoke check. "
+                         "For acceptance tests use a supported offline runner and include the approved test paths.")
+    if not bootstrap and not direct and acceptance_runner(command) == "node" and any(
+            argument.startswith("-") for argument in command[2:]):
+        raise ValueError("Use node --test followed by test files or directories, without test filters.")
+    if not bootstrap and not direct and any(arg in (
+            "--passWithNoTests", "--test-only", "--skipTests", "-DskipTests", "-Dmaven.test.skip=true"
+    ) for arg in command[1:]):
+        raise ValueError("Acceptance verification must run the full selected suite.")
+
+    return {"implementation": implementation, "tests": tests, "image": image,
+            "verificationCommand": command, **({"verificationChecks": checks} if checks else {})}
+
+
+def validate_command(command):
     if (not isinstance(command, list) or not 1 <= len(command) <= 32
             or any(not isinstance(arg, str) or not arg.strip() or len(arg) > 4096
                    or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in arg)
                    for arg in command)
             or command[0].startswith("-")):
-        raise ValueError("The verification command must be a list of executable arguments")
-
-    return {"implementation": implementation, "tests": tests, "image": image,
-            "verificationCommand": command}
+        raise ValueError("Verification commands must be lists of executable arguments")
+    return command
 
 
 def execution_project(ticket, proposal):

@@ -41,6 +41,22 @@ class GitApplyTest(unittest.TestCase):
             self.workspace.apply(patch, self.base, ["other.txt"], [])
         self.assertEqual(self.workspace.git("show", ":probe.txt"), "alpha\nbeta\n")
 
+    def test_marked_format_and_mixed_trailer_are_supported(self):
+        marked = "*** Begin Patch\n*** Update File: probe.txt\n@@\n-alpha\n+first\n beta\n*** End Patch"
+        self.workspace.apply(marked, self.base, [self.path], [])
+        mixed = "--- a/probe.txt\n+++ b/probe.txt\n@@ -1,2 +1,2 @@\n first\n-beta\n+second\n*** End Patch"
+        self.workspace.apply(mixed, self.base, [self.path], [])
+        self.assertEqual(self.workspace.git("show", ":probe.txt"), "first\nsecond\n")
+
+    def test_batch_is_atomic_and_uses_original_staged_text(self):
+        changes = [{"old_text": "alpha", "new_text": "beta"}, {"old_text": "beta", "new_text": "alpha"}]
+        with self.assertRaisesRegex(ValueError, "exactly once"):
+            self.workspace.edit_text(self.path, "", "", self.base, [self.path], [],
+                                     replacements=[*changes, {"old_text": "missing", "new_text": "new"}])
+        self.assertEqual(self.workspace.git("show", ":probe.txt"), "alpha\nbeta\n")
+        self.workspace.edit_text(self.path, "", "", self.base, [self.path], [], replacements=changes)
+        self.assertEqual(self.workspace.git("show", ":probe.txt"), "beta\nalpha\n")
+
     def test_append_creates_and_extends_one_staged_test(self):
         path = "tests/example.js"
         self.workspace.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Fixture")
@@ -50,10 +66,10 @@ class GitApplyTest(unittest.TestCase):
         self.assertEqual(self.workspace.git("show", f":{path}"), "const x = 1;\nassert.equal(x, 1);\n")
         with self.assertRaisesRegex(ValueError, "Path gate denied"):
             self.workspace.append_test("index.html", "bad", base, ["tests"], [])
-        section = "ä" * 2048
+        section = "ä" * 4096
         self.workspace.append_test(path, section, base, ["tests"], [])
         self.assertTrue(self.workspace.git("show", f":{path}").endswith(section + "\n"))
-        with self.assertRaisesRegex(ValueError, "4096"):
+        with self.assertRaisesRegex(ValueError, "8192"):
             self.workspace.append_test(path, section + "x", base, ["tests"], [])
 
     def test_edit_creates_and_replaces_exact_text_inside_allowed_paths(self):

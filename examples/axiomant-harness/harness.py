@@ -24,11 +24,13 @@ from model_stream import ModelError, ModelOutputLimit, Progress, RepeatedModelOu
 from context_budget import ContextBudget, compact_history, dump, redact_images
 from execution_plan import IMAGE_REFERENCE, confirm_execution, execution_project, validate_write_path, validated_execution_plan
 from terminal import Terminal, clean
+from patch_format import normalize_patch
+from verification_contract import acceptance_evidence, acceptance_runner, uncovered_test_suites
 
 
 PROMPTS = json.loads(Path(__file__).with_name("workflows.json").read_text(encoding="utf-8"))
 MAX_TEXT = 24000
-APPEND_TEST_BYTES = 4096
+APPEND_TEST_BYTES = 8192
 RECOVERY_APPEND_TEST_BYTES = 1200
 DEFAULT_CONTEXT_WINDOW = 131072
 DEFAULT_RESPONSE_RESERVE = 65536
@@ -136,12 +138,16 @@ class PlannerEscalation(ValueError):
     """The workflow needs a revised ticket before it can continue."""
 
 
-class CoderProgressEscalation(ModelError):
-    """The Coder ran out of calls and should stop for planner review."""
+class WriterProgressEscalation(ModelError):
+    """The writer needs a checkpoint and a planner decision."""
+
+
+class CoderProgressEscalation(WriterProgressEscalation):
+    """The Coder may have runnable work at the checkpoint."""
 
 
 def npm_verifier(arguments):
-    return PurePosixPath(arguments[0]).name in ("npm", "npx")
+    return PurePosixPath(arguments[0]).name in ("npm", "npx") or acceptance_runner(arguments) == "vitest"
 
 
 def npm_download_choice(reason):
@@ -172,10 +178,11 @@ class WritePathDenied(ValueError):
 
 
 class Workspace:
-    def __init__(self, path, image, verification):
+    def __init__(self, path, image, verification, checks=None):
         self.path = path
         self.image = image
         self.verification = verification
+        self.checks = checks or {}
         self.allow_npm_download = False
         self.project_npm_download = False
         self.project_files = []
@@ -184,7 +191,8 @@ class Workspace:
         return command(["git", "-C", str(self.path), *args], data=data)
 
     def verification_settings(self):
-        return {"image": self.image, "command": self.verification, "network": "disabled"}
+        return {"image": self.image, "command": self.verification, "network": "disabled",
+                **({"checks": self.checks} if self.checks else {})}
 
     def preflight(self):
         executable = self.verification[0]
@@ -348,6 +356,24 @@ class Workspace:
     def apply(self, patch, base, allowed, forbidden):
         if not isinstance(patch, str) or not patch.strip():
             raise ValueError("Provide a nonempty unified diff")
+        def checked_path(path):
+            validate_write_path(path)
+            if not matches(path, allowed) or matches(path, forbidden):
+                raise WritePathDenied(f"Path gate denied {path}")
+
+        def staged_lines(path):
+            staged = self.git("ls-files", "--stage", "--", path)
+            if not staged:
+                return None
+            if len(staged.splitlines()) != 1 or staged.split()[0] not in ("100644", "100755"):
+                raise ValueError("Only ordinary staged files can be edited with marked patches")
+            raw = subprocess.check_output(["git", "-C", str(self.path), "show", f":{path}"], timeout=30)
+            old = raw.decode("utf-8")
+            if "\x00" in old or "\r" in old or (old and not old.endswith("\n")):
+                raise ValueError("Use a unified diff for binary files or files without a final newline")
+            return [line + "\n" for line in old.split("\n")[:-1]]
+
+        patch = normalize_patch(patch, staged_lines, checked_path)
         # A patch hunk must end with a newline. Send bytes so Windows does not
         # translate the model's diff line endings when writing to Git's stdin.
         patch_bytes = (patch if patch.endswith("\n") else patch + "\n").encode("utf-8")
@@ -367,7 +393,7 @@ class Workspace:
             raise ValueError(f"Append a test section of at most {APPEND_TEST_BYTES} UTF-8 bytes")
         return self.edit_text(path, "", text, base, allowed, forbidden, append=True)
 
-    def edit_text(self, path, old_text, new_text, base, allowed, forbidden, *, append=False):
+    def edit_text(self, path, old_text, new_text, base, allowed, forbidden, *, append=False, replacements=None):
         if (not isinstance(path, str) or not re.fullmatch(r"[A-Za-z0-9_./-]+", path)
                 or any(part.casefold() in ("", ".", "..", ".git") for part in path.split("/"))):
             raise ValueError("Provide a simple repository-relative file path")
@@ -384,7 +410,28 @@ class Workspace:
             old = raw.decode("utf-8")
             if "\x00" in old or "\r" in old or (old and not old.endswith("\n")):
                 raise ValueError("Use apply_patch for binary files or files without a final newline")
-        if append or (not staged and not old_text):
+        if replacements is not None:
+            if not staged or not isinstance(replacements, list) or not 1 <= len(replacements) <= 16:
+                raise ValueError("Provide 1 to 16 exact replacements for one existing staged file")
+            spans = []
+            for replacement in replacements:
+                if not isinstance(replacement, dict) or set(replacement) != {"old_text", "new_text"}:
+                    raise ValueError("Each replacement needs old_text and new_text")
+                before, after = replacement["old_text"], replacement["new_text"]
+                if any(not isinstance(value, str) or "\x00" in value or "\r" in value
+                       for value in (before, after)):
+                    raise ValueError("Use plain text with LF line endings")
+                position = old.find(before)
+                if not before or position < 0 or old.find(before, position + 1) >= 0:
+                    raise ValueError("Each old_text must occur exactly once in the original staged file")
+                spans.append((position, position + len(before), after))
+            spans.sort()
+            if any(left[1] > right[0] for left, right in zip(spans, spans[1:])):
+                raise ValueError("Replacement ranges overlap")
+            new = old
+            for start, end, after in reversed(spans):
+                new = new[:start] + after + new[end:]
+        elif append or (not staged and not old_text):
             new = old + new_text
         elif not staged:
             raise ValueError(f"{path} does not exist in the index")
@@ -412,7 +459,8 @@ class Workspace:
         if result.returncode:
             diagnostic = (result.stderr or result.stdout).decode("utf-8", errors="replace").strip()[-4000:]
             stage = "Patch check failed" if check else "Patch application failed"
-            hint = " Read the current staged file with read_file before generating a replacement patch."
+            hint = (" Use read_file_lines and edit_text with an exact old_text/new_text pair. "
+                    "For a unified diff use --- a/path, +++ b/path, @@ -1 +1 @@, -old and +new on separate lines.")
             raise ValueError(f"{stage} (Git exit {result.returncode}): {diagnostic or 'no diagnostic from Git'}.{hint}")
 
     def gate(self, base, allowed, forbidden):
@@ -471,6 +519,8 @@ class Agent:
         self.stream_usage = stream_usage
         self.thinking_level = thinking_level
         self.model_call_budget = model_call_budget
+        self.progress_extensions = 3
+        self.ticket_model_call_budget = 200
         self.reasoning_budget = reasoning_budget
         self.show_reasoning = show_reasoning
         self.terminal = Terminal(plain=plain)
@@ -483,16 +533,48 @@ class Agent:
             bucket = {
                 "model.responded": "model", "model.failed": "model", "model.cancelled": "model",
                 "tool.result": "tools", "build.completed": "gates", "build.blocked": "gates",
-                "workflow.stage_transition": "stages",
+                "workflow.stage_transition": "stages", "review.verdict": "reviews",
+                "workflow.recovery_requested": "recoveries",
             }.get(kind)
+            if kind == "model.requested":
+                scope.setdefault("models", {})[role] = value.get("model")
+                scope["modelRequests"] = scope.get("modelRequests", 0) + 1
+            milestones = scope.setdefault("milestones", {})
+            milestone = None
+            if kind == "tool.result" and not value.get("failed") and role in ("coder", "bootstrap") and value.get("name") in (
+                    "apply_patch", "edit_text", "edit_text_batch"):
+                milestone = "firstImplementationEdit"
+            if kind == "workflow.first_verifiable_result":
+                milestone = "firstGreenVerification"
+            if kind == "workflow.completed":
+                for field in ("implementationFiles", "testFiles", "userOutcome"):
+                    if field in value:
+                        scope[field] = value[field]
+                if value.get("userOutcome"):
+                    milestone = "userOutcomeDelivered"
+            if milestone:
+                milestones.setdefault(milestone, round(time.monotonic() - self.ticket_metrics_started, 3))
+            if kind == "workflow.operator_decision_requested":
+                scope["operatorDecisionRequested"] = True
             if bucket:
                 data = scope["measurements"].setdefault(bucket, {})
                 label = value.get("stage", role) if bucket in ("stages", "gates") else role
                 totals = data.setdefault(label, {"count": 0, "seconds": 0.0})
                 totals["count"] += 1
                 totals["seconds"] = round(totals["seconds"] + value.get("elapsedSeconds", 0), 3)
+                if kind == "build.completed":
+                    if "testsExecuted" in value:
+                        totals["testsExecuted"] = totals.get("testsExecuted", 0) + value["testsExecuted"]
+                    if "changedSuiteCoverage" in value:
+                        totals["lastChangedSuiteCoverage"] = value["changedSuiteCoverage"]
+                    if not value.get("passed"):
+                        totals["unexpectedResults"] = totals.get("unexpectedResults", 0) + 1
+                if kind == "review.verdict" and value.get("decision") in ("changes", "tests", "mixed"):
+                    totals["reworkVerdicts"] = totals.get("reworkVerdicts", 0) + 1
+                if "cost" in (value.get("usage") or {}):
+                    totals["modelCallsWithReportedCost"] = totals.get("modelCallsWithReportedCost", 0) + 1
                 for key, count in (value.get("usage") or {}).items():
-                    if type(count) is int:
+                    if type(count) is int or (key == "cost" and type(count) is float):
                         usage = totals.setdefault("usage", {})
                         usage[key] = usage.get(key, 0) + count
                 if kind in ("model.failed", "model.cancelled", "build.blocked") or value.get("failed"):
@@ -515,6 +597,7 @@ class Agent:
             if "operatorWaitSeconds" in checkpoint:
                 metrics["operatorWaitSeconds"] = checkpoint["operatorWaitSeconds"]
         self.ticket_metrics = metrics
+        self.ticket_metrics_started = started
         outcome = "finished"
         try:
             yield
@@ -532,6 +615,30 @@ class Agent:
             metrics.update(outcome=outcome, lastStage=current_stage(),
                            finishedAt=datetime.now(timezone.utc).isoformat(),
                            activeSeconds=round(time.monotonic() - started, 3))
+            data = metrics["measurements"]
+            tool_calls = sum(item["count"] for item in data.get("tools", {}).values())
+            tool_failures = sum(item.get("failures", 0) for item in data.get("tools", {}).values())
+            if tool_calls:
+                metrics["toolFailureRate"] = tool_failures / tool_calls
+            reviews = data.get("reviews", {}).values()
+            review_count = sum(item["count"] for item in reviews)
+            if review_count:
+                metrics["reviewReworkRatio"] = sum(item.get("reworkVerdicts", 0) for item in reviews) / review_count
+            if "operatorDecisionRequested" in metrics or checkpoint:
+                metrics["completedAutonomously"] = False
+            else:
+                metrics["completedAutonomously"] = outcome == "finished"
+            costs = [item["usage"]["cost"] for item in data.get("model", {}).values()
+                     if "cost" in item.get("usage", {})]
+            if costs:
+                metrics["reportedModelCost"] = round(sum(costs), 8)
+                metrics["modelCallsWithReportedCost"] = sum(
+                    item.get("modelCallsWithReportedCost", 0) for item in data.get("model", {}).values())
+            if metrics.get("implementationFiles") and not checkpoint:
+                tokens = [item["usage"]["total_tokens"] for item in data.get("model", {}).values()
+                          if "total_tokens" in item.get("usage", {})]
+                if tokens:
+                    metrics["reportedTokensPerImplementationFile"] = round(sum(tokens) / metrics["implementationFiles"])
             with self.trace.with_name("ticket-metrics.jsonl").open("a", encoding="utf-8") as log:
                 print(json.dumps(metrics, ensure_ascii=False), file=log)
             self.event("harness", "workflow.attempt_summary", metrics)
@@ -543,6 +650,14 @@ class Agent:
                                  f" ({sum(v['count'] for v in buckets.values())})")
             if "operatorWaitSeconds" in metrics:
                 parts.append(f"{metrics['operatorWaitSeconds']:.1f}s since operator decision requested")
+            for key, label in (("firstImplementationEdit", "first code edit"),
+                               ("firstGreenVerification", "first green verification")):
+                if key in metrics.get("milestones", {}):
+                    parts.append(f"{metrics['milestones'][key]:.1f}s to {label}")
+            if tool_failures:
+                parts.append(f"{tool_failures}/{tool_calls} tool failures")
+            if costs:
+                parts.append(f"${metrics['reportedModelCost']:.4f} reported cost")
             self.terminal.status(f"Timing · {ticket}", " · ".join(parts))
 
     def ticket_timing(self, ticket):
@@ -581,6 +696,13 @@ class Agent:
         return self.model_profiles[profile_name]["model"] if profile_name else self.model
 
     def request(self, role, turn, body):
+        metrics = getattr(self, "ticket_metrics", None)
+        if metrics is not None and metrics.get("modelRequests", 0) >= self.ticket_model_call_budget:
+            detail = (f"Ticket model-call ceiling reached ({self.ticket_model_call_budget}). "
+                      "Resume the saved checkpoint for another bounded attempt.")
+            if role in WRITER_ROLES:
+                raise CoderProgressEscalation(detail) if role == "coder" else WriterProgressEscalation(detail)
+            raise ModelError(detail)
         label = f"{role} #{turn}"
         profile_name = self.model_profile(role)
         profile = self.model_profiles[profile_name] if profile_name else None
@@ -718,30 +840,38 @@ class Agent:
         recovery_tool = next((name for name in ("append_test", "edit_text", "apply_patch") if name in tools),
                              "apply_patch")
         call_limit = self.model_call_budget or (24 if role in WRITER_ROLES else 16)
+        if role == "progress-reviewer":
+            call_limit = min(call_limit, 3)
         extra_calls = min(6, call_limit) if on_call_limit else 0
         recent_calls = []
         turn = 0
         budget_end = call_limit
         extension_granted = False
+        extensions = 0
         compact_recovery = False
         used_compact_recovery = False
         recovery_rejections = 0
+        edit_failures = 0
         while True:
             if turn == budget_end:
-                if not on_call_limit or extension_granted:
+                if not on_call_limit or extensions >= self.progress_extensions:
                     break
                 reason = on_call_limit(recent_calls, extra_calls)
                 if reason:
-                    if role == "coder":
-                        raise CoderProgressEscalation(reason)
-                    raise ModelError(reason)
+                    raise CoderProgressEscalation(reason) if role == "coder" else WriterProgressEscalation(reason)
                 extension_granted = True
+                extensions += 1
                 budget_end = turn + extra_calls
                 if role == "coder":
                     self.terminal.status("Coder", f"Progress review approved {extra_calls} additional calls.")
                 else:
-                    self.terminal.status(role, f"Saved test changes justify {extra_calls} additional calls.")
+                    self.terminal.status(role, f"Progress review approved {extra_calls} additional calls.")
             turn += 1
+            if on_call_limit and turn in (budget_end - 2, budget_end):
+                messages[0]["content"] = self.messages(role, context)[0]["content"] + (
+                    f"\n\n{budget_end - turn + 1} calls remain before the next progress checkpoint. "
+                    "Submit completed work now. For a verifier prerequisite use the blocker tool if available."
+                )
             observation = {"turn": turn, "toolResults": []}
             if on_call_limit:
                 recent_calls = [*recent_calls[-4:], observation]
@@ -792,11 +922,12 @@ class Agent:
                 can_retry = (not recovering_writer and short_patch_retries < 3
                              and role in WRITER_ROLES and recovery_tool in tools and turn < budget_end)
                 if not can_retry:
-                    if role != "coder" or not on_call_limit:
+                    if role not in WRITER_ROLES or not on_call_limit:
                         raise
                     if extension_granted:
-                        raise CoderProgressEscalation(
-                            f"Coder output was cut off on call {turn} and could not recover during its extension. "
+                        error_type = CoderProgressEscalation if role == "coder" else WriterProgressEscalation
+                        raise error_type(
+                            f"{'Coder' if role == 'coder' else role} output was cut off on call {turn} and could not recover during its extension. "
                             f"Last model error: {error}"
                         ) from error
                     budget_end = turn
@@ -836,6 +967,10 @@ class Agent:
                 compact_recovery = recovering_writer = False
             messages.append({"role": "assistant", **message})
             if not message.get("tool_calls"):
+                if on_call_limit and role in WRITER_ROLES and stop_after:
+                    messages.append({"role": "user", "content":
+                                     "Record the handoff with submit_work, or continue with the appropriate tool."})
+                    continue
                 return message.get("content") or ""
             for call in message["tool_calls"]:
                 name = call["function"]["name"]
@@ -888,6 +1023,16 @@ class Agent:
                     recovery_rejections += 1
                     if recovery_rejections >= 3:
                         raise ModelError(f"Recovery stopped after three rejected decision calls. Last error: {output['error']}")
+                if on_call_limit and name in ("append_test", "apply_patch", "edit_text", "edit_text_batch"):
+                    edit_failures = edit_failures + 1 if failed else 0
+                    if edit_failures == 2:
+                        messages[0]["content"] += (
+                            "\nRepeated edit failures. Re-read only the relevant staged lines and use edit_text "
+                            "for the smallest exact replacement. Reuse successful staged changes."
+                        )
+                    if edit_failures >= 4 and self.progress_extensions > 1:
+                        reason = f"{role} had four consecutive failed edits. Last tool error: {output['error']}"
+                        raise CoderProgressEscalation(reason) if role == "coder" else WriterProgressEscalation(reason)
                 if on_call_limit:
                     result = dump(output)
                     excerpt = result if len(result) <= 480 else result[:260] + " ... " + result[-200:]
@@ -898,7 +1043,8 @@ class Agent:
                 messages.append({"role": "tool", "tool_call_id": tool_id, "content": json.dumps(output)})
         if role == "coder" and on_call_limit:
             raise CoderProgressEscalation(f"Coder used all {turn} calls including its progress extension.")
-        raise ModelError(f"{role} used all {turn} model calls without finishing. "
+        error_type = WriterProgressEscalation if on_call_limit and role in WRITER_ROLES else ModelError
+        raise error_type(f"{role} used all {turn} model calls without finishing. "
                          "Use --model-call-budget to allow more calls for a role.")
 
 
@@ -1000,6 +1146,11 @@ def plan(agent, workspace, base, project, history, drafts, memory=None, *, escal
             raise ValueError("Choose an owner declared in the project configuration")
         if not ticket.get("specification") or not ticket.get("acceptance") or not ticket.get("title"):
             raise ValueError("Include title, specification and acceptance criteria")
+        kind = ticket.get("kind", "classic")
+        if kind not in ("bootstrap", "classic", "direct", "repair"):
+            raise ValueError("Choose kind bootstrap, classic, direct or repair")
+        if kind == "bootstrap" and project is not None and owner != project.get("bootstrapOwner"):
+            raise ValueError("Use the configured bootstrap owner for a bootstrap ticket")
         drafts[ticket["id"]] = ticket
         return {"draft": ticket["id"], "awaitingOperatorApproval": True}
 
@@ -1124,7 +1275,11 @@ def propose_execution(agent, workspace, base, ticket, image, earlier, unavailabl
     )
     context = {"ticket": ticket, "imageOverride": image, "previousOwnerPlan": earlier,
                "previousVerificationFailure": unavailable, "workflow": workflow}
-    stop_after = "propose_execution"
+    tools["report_verifier_blocker"] = (
+        tool("report_verifier_blocker", "Record a missing prerequisite for actual offline verification", "reason"),
+        report_blocker,
+    )
+    stop_after = ("propose_execution", "report_verifier_blocker")
     if locked_scope is not None:
         context["verifierRecovery"] = {
             "approvedWritePaths": locked_scope,
@@ -1139,11 +1294,6 @@ def propose_execution(agent, workspace, base, ticket, image, earlier, unavailabl
                 "or other prerequisite is unavailable, report it with report_verifier_blocker."
             ),
         }
-        tools["report_verifier_blocker"] = (
-            tool("report_verifier_blocker", "Record the prerequisite needed to resume offline verification", "reason"),
-            report_blocker,
-        )
-        stop_after = ("propose_execution", "report_verifier_blocker")
     agent.run("execution-plan", context, tools, stop_after=stop_after)
     if blocker is not None:
         raise PlannerEscalation(blocker)
@@ -1186,6 +1336,8 @@ def recovery_stage(source):
         "test-reviewer": "test-engineer",
         "test-repair-review": "test-repair",
         "bootstrap-gate": "bootstrap",
+        "bootstrap-progress": "bootstrap",
+        "test-progress": "test-engineer",
     }.get(source, "coder")
 
 
@@ -1221,10 +1373,20 @@ def legacy_recovery_stage(workflow):
     return recovery_stage(escalation["source"])
 
 
+def execution_kind(ticket, requested_workflow):
+    kind = ticket.get("kind", "classic")
+    if kind == "bootstrap":
+        return kind
+    if requested_workflow == "direct":
+        return requested_workflow
+    return kind
+
+
 def implementation(agent, workspace, initial, project, ticket, *, resume=None, save_checkpoint=None,
                    workflow="classic"):
     started = time.monotonic()
     run_id = uuid.uuid4().hex
+    workflow = execution_kind(ticket, workflow)
     run_info = {"ticket": ticket.get("id"), "workflow": workflow, "runId": run_id, "resumed": resume is not None}
     direct = workflow == "direct"
     owner = project["owners"][ticket["owner"]]
@@ -1242,6 +1404,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                "architecture": project.get("architecture"), "codingRules": project.get("codingRules"),
                "verification": {**verification, "preflight": preflight["status"]}}
 
+    context["workflow"] = "bootstrap" if ticket.get("kind") == "bootstrap" else "direct" if direct else "classic"
     context["dependencyPreparation"] = {
         "npmDownloadsPreapproved": getattr(workspace, "project_npm_download", False) is True,
         "policy": "Tests run offline. The harness prepares npm dependencies from the current package.json and "
@@ -1264,19 +1427,30 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         handoff = {}
 
         def submit_work(summary):
-            if not isinstance(summary, str) or not summary.strip() or len(summary) > 1600:
+            if not isinstance(summary, str) or not summary.strip():
                 raise ValueError("Provide a concise handoff of at most 1600 characters")
-            handoff["summary"] = summary.strip()
+            handoff["summary"] = summary.strip()[:1600]
             return "Handoff recorded"
 
         tools["apply_patch"] = (
-            tool("apply_patch", "Apply a unified diff against current staged content; after a context mismatch, read_file before retrying", "patch"),
+            tool("apply_patch", "Apply a complete Git unified diff or a marked *** Begin Patch diff against staged content.", "patch"),
             lambda patch: workspace.apply(patch, base, allowed, forbidden),
         )
         tools["edit_text"] = (
             tool("edit_text", "Create a new file with empty old_text, or replace a unique exact text fragment "
                  "in an existing file. Supply plain text, without diff markers.", "path", "old_text", "new_text"),
             lambda path, old_text, new_text: workspace.edit_text(path, old_text, new_text, base, allowed, forbidden),
+        )
+        edit_many = tool("edit_text_batch", "Atomically replace several exact, nonoverlapping text fragments in one staged file.",
+                         "path", "replacements")
+        edit_many["function"]["parameters"]["properties"]["replacements"] = {
+            "type": "array", "items": {"type": "object",
+                "properties": {"old_text": {"type": "string"}, "new_text": {"type": "string"}},
+                "required": ["old_text", "new_text"], "additionalProperties": False},
+        }
+        tools["edit_text_batch"] = (
+            edit_many, lambda path, replacements: workspace.edit_text(
+                path, "", "", base, allowed, forbidden, replacements=replacements),
         )
         if role == "test-engineer":
             tools["append_test"] = (
@@ -1328,7 +1502,15 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 "The harness will run the approved check after submission."
             )
 
+        previous_tree = None
+
         def assess_progress(recent_calls, extra_calls):
+            nonlocal previous_tree
+            tree = workspace.git("write-tree").strip()
+            changed = list(filter(None, workspace.changes(base)))
+            if not changed or tree == previous_tree:
+                return f"{role} made no net staged progress since the last checkpoint."
+            previous_tree = tree
             workspace.gate(base, allowed, forbidden)
             verdict = {}
 
@@ -1347,8 +1529,9 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             )
             review_context = {"ticket": ticket, "allowedPaths": allowed, "changedPaths": workspace.changes(base),
                               "attemptBase": base, "recentCalls": recent_calls, "feedback": role_context["feedback"],
-                              "additionalCalls": extra_calls}
-            agent.terminal.status("Progress review", "Checking whether the Coder is still making progress.")
+                              "additionalCalls": extra_calls, "writer": role,
+                              "diffStats": workspace.git("diff", "--cached", "--numstat", base)[:1600]}
+            agent.terminal.status("Progress review", f"Checking whether {role} is still making progress.")
             try:
                 agent.run("progress-reviewer", review_context, review_tools, stop_after="submit_progress_verdict")
             except ModelError as error:
@@ -1359,19 +1542,13 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             continues = verdict["decision"] == "continue"
             agent.terminal.result("Progress review", "CONTINUE" if continues else "ESCALATE",
                                   verdict["findings"], accent="green" if continues else "red", markdown=True)
+            if continues:
+                agent.event(role, "model.calls_extended", {**run_info, "additionalCalls": extra_calls})
             return verdict["findings"] if verdict["decision"] == "escalate" else None
 
-        def check_test_progress(recent_calls, extra_calls):
-            if not any(workspace.changes(base)):
-                return "Test Engineer reached the model call limit without new staged test changes."
-            agent.event(role, "model.calls_extended", {**run_info, "additionalCalls": extra_calls})
-            return None
-
-        run_options = {"stop_after": ("submit_work", "submit_test_objection") if can_object else "submit_work"}
-        if role == "coder" and not direct:
-            run_options["on_call_limit"] = assess_progress
-        elif role == "test-engineer":
-            run_options["on_call_limit"] = check_test_progress
+        run_options = {"stop_after": ("submit_work", "submit_test_objection") if can_object else "submit_work",
+                       "on_call_limit": assess_progress}
+        if role == "test-engineer":
             run_options["stop_after"] = ("submit_work", "submit_verification_blocker")
         report = agent.run(role, role_context, tools, **run_options)
         report = handoff.get("setupBlocker", handoff.get("summary", report))
@@ -1405,18 +1582,32 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             if review_mode == "test-objection":
                 valid.remove("approve")
 
-        def submit(decision, findings):
+        def submit(decision, findings, notes=None, severity=None):
+            if severity not in (None, "blocker", "major", "minor", "suggestion"):
+                raise ValueError("Choose blocker, major, minor or suggestion")
+            if notes is not None and not isinstance(notes, str):
+                raise ValueError("Provide notes as text")
             if decision not in valid:
                 raise ValueError(f"Choose one of {sorted(valid)}")
             if not isinstance(findings, str) or not findings.strip():
                 raise ValueError("Provide concrete findings supporting the decision")
+            if severity in ("minor", "suggestion") and decision != "approve":
+                raise ValueError("Minor findings and suggestions belong in notes on approval.")
             verdict.update(decision=decision, findings=findings)
+            if notes:
+                verdict["notes"] = notes
+            if severity:
+                verdict["severity"] = severity
             return "Verdict recorded"
 
         tools = read_tools(workspace, base)
         choices = ", ".join(sorted(valid))
-        tools["submit_verdict"] = (tool("submit_verdict", f"Record one decision ({choices}) and concrete findings",
-                                        "decision", "findings"), submit)
+        review_tool = tool("submit_verdict", f"Record one decision ({choices}) and concrete findings", "decision", "findings")
+        review_tool["function"]["parameters"]["properties"].update(
+            notes={"type": "string", "description": "Optional minor findings and suggestions"},
+            severity={"type": "string", "enum": ["blocker", "major", "minor", "suggestion"]},
+        )
+        tools["submit_verdict"] = (review_tool, submit)
         stop_after = "submit_verdict"
         if role == "reviewer" and review_mode is None:
             def submit_mixed(test_findings, code_findings):
@@ -1453,7 +1644,10 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             "mixed": ("TEST AND CODE CHANGES REQUESTED", "yellow"),
             "escalate": ("ESCALATE TO PLANNER", "red"),
         }[verdict["decision"]]
-        agent.terminal.result(role.replace("-", " ").title(), outcome, verdict["findings"],
+        findings = verdict["findings"]
+        if verdict.get("notes"):
+            findings += "\n\n**Non-blocking notes**\n\n" + verdict["notes"]
+        agent.terminal.result(role.replace("-", " ").title(), outcome, findings,
                               accent=accent, markdown=True)
         return verdict
 
@@ -1469,6 +1663,26 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                      retry_stage=state["stage"])
             return None
         gate_seconds = round(time.monotonic() - gate_started, 3)
+        category = ("smoke" if stage == "bootstrap" or direct and not acceptance_runner(verification["command"])
+                    else "acceptance")
+        if category == "acceptance" and isinstance(workspace, Workspace):
+            executed = acceptance_evidence(result.get("log", ""))
+            known_files = [path for path in workspace.changes(initial) if matches(path, owner.get("tests", ()))
+                           and re.search(r"(?:[._-](?:test|spec)\.[cm]?[jt]sx?|(?:^|/)test_[^/]+\.py|_test\.py|Tests?\.java)$", path)]
+            omitted = uncovered_test_suites(verification["command"], known_files, result.get("log", ""))
+            result = {**result, "testsExecuted": executed, "changedTestSuites": known_files,
+                      "omittedTestSuites": omitted}
+            if known_files:
+                result["changedSuiteCoverage"] = (len(known_files) - len(omitted)) / len(known_files) if executed else 0
+            if not executed or omitted:
+                reason = ("The acceptance command did not select changed test suites: " + ", ".join(omitted)
+                          if omitted else "The acceptance command produced no evidence that tests ran.")
+                result["missingAcceptanceEvidence"] = True
+                agent.event("verification", "build.blocked", {**run_info, "stage": stage, "commit": commit,
+                            "category": category, "elapsedSeconds": gate_seconds, "error": reason, **result})
+                escalate("verification-environment", reason, result, retry_stage=state["stage"])
+                return None
+        result = {**result, "category": category} if isinstance(workspace, Workspace) else result
         red = result["exitCode"] != 0
         passed = red == expect_red
         message = ("Expected red result" if red else "Tests passed before implementation; expected red") if expect_red else (
@@ -1478,6 +1692,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                      "activeSeconds": round(time.monotonic() - started, 3),
                      "expected": "red" if expect_red else "green", "passed": passed, "elapsedSeconds": gate_seconds})
         details = f"Stage: {stage} · Exit code: {result['exitCode']} · {gate_seconds:.1f}s"
+        if "testsExecuted" in result:
+            details += f" · {result['testsExecuted']} tests reported"
         if not passed and red and result.get("log"):
             summary = gate_context(result, {})
             if summary.get("failures"):
@@ -1487,6 +1703,37 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             else:
                 details += "\n\n" + summary["log"]
         agent.terminal.result("Verification gate", message, details, accent="green" if passed else "red")
+        if passed and not expect_red and isinstance(workspace, Workspace):
+            for category, arguments in workspace.checks.items():
+                check_started = time.monotonic()
+                check = Workspace(workspace.path, workspace.image, arguments)
+                check.allow_npm_download = workspace.allow_npm_download
+                check.project_npm_download = workspace.project_npm_download
+                try:
+                    extra = check.verify()
+                except VerificationEnvironmentError as error:
+                    agent.event("verification", "build.blocked", {**run_info, "stage": stage, "commit": commit,
+                                "category": category, "error": str(error),
+                                "elapsedSeconds": round(time.monotonic() - check_started, 3)})
+                    escalate("verification-environment", str(error), {"command": arguments}, retry_stage=state["stage"])
+                    return None
+                success = extra["exitCode"] == 0
+                if category == "regression":
+                    extra["testsExecuted"] = acceptance_evidence(extra["log"])
+                    success = success and extra["testsExecuted"] > 0
+                    if not extra["testsExecuted"]:
+                        extra["log"] += "\nNo regression test execution evidence."
+                extra = {**extra, "category": category, "exitCode": extra["exitCode"] or (0 if success else 1)}
+                agent.event("verification", "build.completed",
+                            {**extra, **run_info, "stage": stage, "commit": commit, "expected": "green",
+                             "passed": success, "elapsedSeconds": round(time.monotonic() - check_started, 3)})
+                agent.terminal.result("Verification gate", f"{category.title()} · {'Passed' if success else 'Failed'}",
+                                      f"Stage: {stage}" if success else extra["log"][-1600:],
+                                      accent="green" if success else "red")
+                if not success:
+                    return extra
+        if passed and not expect_red:
+            agent.event("harness", "workflow.first_verifiable_result", {**run_info, "stage": stage, "commit": commit})
         return result
 
     bootstrap = ticket.get("kind") == "bootstrap"
@@ -1562,6 +1809,11 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                      (feedback if isinstance(feedback, str) else "See the gate result."), result,
                      retry_stage="test-engineer")
             return
+        if state["testAttempts"] >= 2 and not state.get("plannerRecoveryUsed"):
+            details = feedback if isinstance(feedback, str) else "See the gate result."
+            escalate(source, "Repeated test rework. Plan the smallest sufficient fix. " + details, result,
+                     retry_stage="test-engineer")
+            return
         advance("test-engineer", feedback=feedback)
 
     def repair_approved_tests(source, findings, result, *, code_findings=None):
@@ -1588,8 +1840,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         try:
             commit, report, _ = write("test-engineer", head, owner["tests"], forbidden, state["feedback"],
                                       allow_unchanged=original != head)
-        except (ModelError, KeyboardInterrupt):
-            if save_checkpoint and any(workspace.changes(head)):
+        except (ModelError, KeyboardInterrupt) as error:
+            if (save_checkpoint or isinstance(error, WriterProgressEscalation)) and any(workspace.changes(head)):
                 workspace.gate(head, owner["tests"], forbidden)
                 tree = workspace.git("write-tree").strip()
                 snapshot = workspace.git("-c", "user.name=Relay Harness", "-c",
@@ -1597,7 +1849,12 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                                          "commit-tree", tree, "-p", head,
                                          "-m", f"{ticket['id']}: unfinished tests").strip()
                 advance(stage, head=snapshot, testWorkBase=original)
-                agent.terminal.status("Checkpoint", "Unfinished tests saved for /approve.", style="yellow")
+                agent.terminal.status("Checkpoint", "Saved staged test work.", style="yellow")
+                if isinstance(error, WriterProgressEscalation):
+                    workspace.git("reset", "--hard", snapshot)
+            if isinstance(error, WriterProgressEscalation):
+                escalate("test-progress", str(error), retry_stage=stage)
+                return None
             raise
         return commit, report, original
 
@@ -1606,7 +1863,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         stage = state["recoveryStage"]
         role = "test-engineer" if stage in ("test-engineer", "test-repair") else stage
         environment_blocked = escalation["source"] == "verification-environment"
-        can_prepare_npm = (environment_blocked and npm_verifier(verification["command"])
+        blocked_command = (escalation.get("verificationGate") or {}).get("command") or verification["command"]
+        can_prepare_npm = (environment_blocked and npm_verifier(blocked_command)
                            and (workspace.path / "package.json").is_file()
                            and bool(re.search(r"\b(?:ENOTCACHED|EAI_AGAIN|ENOTFOUND|ENETUNREACH)\b",
                                               escalation["findings"])))
@@ -1701,19 +1959,20 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 request_npm_download,
             )
             stop_after += ("request_npm_download",)
-        if response.get("action") == "retry_saved_coder" and response.get("selectedOption") == 1 and "coder" in destinations:
-            submit("coder", "Inspect the saved implementation and run verification if needed. "
-                  "Use the actual gate failures to guide a focused repair within the approved paths.")
+        retry_action = "retry_saved_coder" if role == "coder" else "retry_saved_writer"
+        if response.get("action") == retry_action and response.get("selectedOption") == 1 and role in destinations:
+            submit(role, "Inspect the saved work and verify it if needed. "
+                  "Use the evidence to finish the smallest remaining change within the approved paths.")
         else:
             try:
                 agent.run("planner-recovery", recovery_context, tools, stop_after=stop_after)
             except ModelError as error:
-                if stage == "coder" and not environment_blocked and not operator_selected:
+                if role in WRITER_ROLES and not environment_blocked and not operator_selected:
                     pause_for_choice({
-                        "question": f"The saved Coder checkpoint is ready for recovery. {error} "
-                                    "Authorize another Coder attempt with the existing write scope and verification?",
-                        "options": ["Retry the Coder once from the saved checkpoint", "Keep the ticket paused"],
-                        "action": "retry_saved_coder",
+                        "question": f"Planner recovery could not decide. {error} "
+                                    f"Authorize one more {role} attempt with the existing write scope and checks?",
+                        "options": [f"Retry {role} once from the saved checkpoint", "Keep the ticket paused"],
+                        "action": retry_action,
                     })
                 verdict.update(decision="operator", guidance=f"Planner could not decide: {error}")
         if choice:
@@ -1742,8 +2001,12 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         stage = state["stage"]
         head = state["head"]
         if stage == "complete":
+            paths = [path for path in workspace.changes(initial) if path]
+            tests = [path for path in paths if matches(path, all_tests)]
             agent.event("harness", "workflow.completed",
-                        {**run_info, "commit": head, "activeSeconds": round(time.monotonic() - started, 3)})
+                        {**run_info, "commit": head, "userOutcome": ticket.get("userOutcome"),
+                         "implementationFiles": len(paths) - len(tests), "testFiles": len(tests),
+                         "activeSeconds": round(time.monotonic() - started, 3)})
             return head
         if stage == "planner-escalation":
             legacy_stage = legacy_recovery_stage(state)
@@ -1758,7 +2021,21 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         elif stage == "verification-blocked":
             advance(state["recoveryStage"])
         elif stage == "bootstrap":
-            commit, _, _ = write("bootstrap", head, implementation_paths, (), state["feedback"])
+            try:
+                commit, _, _ = write("bootstrap", head, implementation_paths, (), state["feedback"],
+                                     allow_unchanged=bool(state.get("bootstrapWorkSaved")))
+            except WriterProgressEscalation as error:
+                if any(workspace.changes(head)):
+                    workspace.gate(initial, implementation_paths, ())
+                    tree = workspace.git("write-tree").strip()
+                    snapshot = workspace.git("-c", "user.name=Relay Harness", "-c",
+                                             "user.email=harness@localhost", "-c", "commit.gpgSign=false",
+                                             "commit-tree", tree, "-p", head,
+                                             "-m", f"{ticket['id']}: unfinished bootstrap").strip()
+                    workspace.git("reset", "--hard", snapshot)
+                    state.update(head=snapshot, bootstrapWorkSaved=True)
+                escalate("bootstrap-progress", str(error), retry_stage="bootstrap")
+                continue
             advance("bootstrap-gate", head=commit)
         elif stage == "bootstrap-gate":
             result = run_gate("bootstrap", head)
@@ -1769,7 +2046,10 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             else:
                 advance("complete")
         elif stage == "test-engineer":
-            commit, report, _ = write_tests(stage, head, ())
+            written = write_tests(stage, head, ())
+            if written is None:
+                continue
+            commit, report, _ = written
             advance("test-gate", head=commit, report=report, testWorkBase=None,
                     testAttempts=state["testAttempts"] + 1)
         elif stage == "test-gate" or (stage == "test-reviewer" and "redGate" not in state):
@@ -1799,7 +2079,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                     stage, head, implementation_paths, all_tests, feedback, state.get("approvedTests"),
                     code_findings=code_findings, allow_unchanged=bool(feedback) and not direct,
                 )
-            except CoderProgressEscalation as error:
+            except WriterProgressEscalation as error:
                 workspace.gate(state["testCommit"], implementation_paths, all_tests)
                 if any(workspace.changes(head)):
                     tree = workspace.git("write-tree").strip()
@@ -1811,6 +2091,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 if state["head"] != head:
                     advance("coder-progress-gate", report=str(error), progressGateChecked=False)
                     workspace.git("reset", "--hard", snapshot)
+                elif head != state["testCommit"]:
+                    advance("coder-progress-gate", report=str(error), progressGateChecked=False)
                 else:
                     escalate("progress-reviewer", str(error))
                 continue
@@ -1844,7 +2126,10 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             else:
                 escalate(stage, f"Coder: {evidence['coder']}\nReviewer: {verdict['findings']}", result)
         elif stage == "test-repair":
-            commit, report, original = write_tests(stage, head, implementation_paths)
+            written = write_tests(stage, head, implementation_paths)
+            if written is None:
+                continue
+            commit, report, original = written
             advance("test-repair-gate", head=commit, testRepairBase=original, testRepairReport=report,
                     testWorkBase=None, testAttempts=state["testAttempts"] + 1)
         elif stage == "test-repair-gate":
@@ -1903,6 +2188,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             elif state["coderAttempts"] >= 3:
                 escalate(stage, "Implementation repair budget exhausted. " + verdict["findings"], result,
                          retry_stage="coder")
+            elif state["coderAttempts"] >= 2 and not state.get("plannerRecoveryUsed"):
+                escalate(stage, "Repeated implementation rework. " + verdict["findings"], result, retry_stage="coder")
             else:
                 advance("coder", feedback=verdict["findings"])
         else:
@@ -2000,11 +2287,19 @@ def main():
                         help="tokens reserved and allowed for each response (default: %(default)s)")
     parser.add_argument("--reasoning-budget", type=int,
                         help="llama.cpp thinking budget (default with --local: 8192; -1 omits the request field)")
+    parser.add_argument("--progress-extensions", type=int, default=3,
+                        help="Maximum progress-reviewed extensions per writer attempt (default: 3)")
+    parser.add_argument("--ticket-model-call-budget", type=int, default=200,
+                        help="Maximum model requests across all roles per ticket attempt (default: 200)")
     parser.add_argument("--model-call-budget", type=int,
                         help="maximum model calls per role invocation (default: 24 for writers, 16 otherwise)")
     args = parser.parse_args()
     if args.reasoning_budget is not None and args.reasoning_budget < -1:
         parser.error("--reasoning-budget must be at least -1")
+    if args.ticket_model_call_budget < 1:
+        parser.error("--ticket-model-call-budget must be positive")
+    if args.progress_extensions < 0:
+        parser.error("--progress-extensions must be nonnegative")
     if args.model_call_budget is not None and args.model_call_budget < 1:
         parser.error("--model-call-budget must be positive")
     if args.response_reserve < 1 or args.context_window - args.response_reserve < 1024:
@@ -2075,6 +2370,8 @@ def run_project(args, repository, parser):
                   budget=ContextBudget(args.context_window, args.response_reserve),
                   model_call_budget=args.model_call_budget,
                   reasoning_budget=None if reasoning_budget == -1 else reasoning_budget)
+    agent.progress_extensions = args.progress_extensions
+    agent.ticket_model_call_budget = args.ticket_model_call_budget
     agent.model_profiles = profiles
     agent.default_profile = settings.get("defaultProfile")
     agent.role_profiles = role_profiles
@@ -2293,13 +2590,28 @@ def run_project(args, repository, parser):
             progress = saved["workflow"] if same_checkpoint else None
             environment_pause = progress if progress and progress["stage"] == "verification-blocked" else None
             approved_verifier = identity.get("verification")
+            incompatible_verifier = (ticket.get("kind") not in ("bootstrap", "direct") and args.workflow == "classic"
+                                     and approved_verifier and not acceptance_runner(approved_verifier["command"]))
+            if incompatible_verifier and progress and not environment_pause:
+                retry_stage = progress["stage"]
+                retry_stage = {"test-reviewer": "test-gate", "reviewer": "coder-gate",
+                               "test-repair-review": "test-repair-gate"}.get(retry_stage, retry_stage)
+                progress.update(stage="verification-blocked", recoveryStage=retry_stage,
+                                escalation={"source": "verification-environment",
+                                            "findings": "Replace the saved smoke command with a test runner.",
+                                            "verificationGate": None})
+                environment_pause = progress
+                save_state()
             if progress and not environment_pause and args.image in (None, approved_verifier["image"]):
                 agent.terminal.status("Execution", f"Resuming {key} with its saved execution settings.")
                 return validated_execution_plan(
                     {**identity["project"]["owners"][ticket["owner"]], "image": approved_verifier["image"],
-                     "verificationCommand": approved_verifier["command"]}, ticket, workflow=args.workflow,
+                     "verificationCommand": approved_verifier["command"],
+                     "verificationChecks": approved_verifier.get("checks", {})}, ticket, workflow=args.workflow,
                 )
-            if environment_pause and (reuse_approved or args.image or native_loader_failed(
+            missing_evidence = environment_pause and (
+                environment_pause["escalation"].get("verificationGate") or {}).get("missingAcceptanceEvidence")
+            if environment_pause and not missing_evidence and not incompatible_verifier and (reuse_approved or args.image or native_loader_failed(
                 environment_pause["escalation"]["findings"]
             ) or (
                 (workspace.path / "package.json").is_file() and npm_verifier(approved_verifier["command"])
@@ -2307,19 +2619,21 @@ def run_project(args, repository, parser):
                 approved_paths = identity["project"]["owners"][ticket["owner"]]
                 proposal = validated_execution_plan(
                     {**approved_paths, "verificationCommand": approved_verifier["command"],
-                     "image": approved_verifier["image"]},
+                     "image": approved_verifier["image"],
+                     "verificationChecks": approved_verifier.get("checks", {})},
                     ticket, args.image, workflow=args.workflow,
                 )
                 if proposal["image"] == approved_verifier["image"]:
                     return proposal
             elif (cached and cached.get("ticket") == ticket and cached.get("base") == base
                     and cached.get("workflow", "classic") == args.workflow and not cached.get("verificationFailure")
-                    and not environment_pause):
+                    and not environment_pause and (ticket.get("kind") in ("bootstrap", "direct")
+                         or args.workflow == "direct" or acceptance_runner(cached["settings"]["verificationCommand"]))):
                 proposal = validated_execution_plan(cached["settings"], ticket, args.image, workflow=args.workflow)
                 if reuse_approved:
                     return proposal
             else:
-                if reuse_approved:
+                if reuse_approved and not (missing_evidence or incompatible_verifier):
                     raise ValueError("The previous execution settings changed. Inspect the checkpoint before resuming.")
                 earlier = next((entry["settings"] for entry in reversed(list(execution_plans.values()))
                                 if entry["ticket"].get("owner") == ticket["owner"]
@@ -2341,11 +2655,14 @@ def run_project(args, repository, parser):
                     raise
             agent.terminal.sections(f"Execution proposal · {key}", [
                 ("Write access", [("Implementation", "\n".join(proposal["implementation"])),
-                                  ("Tests", ("Existing checks are read-only" if args.workflow == "direct" else
+                                  ("Tests", ("Existing checks are read-only" if args.workflow == "direct" or ticket.get("kind") == "direct" else
                                              "\n".join(proposal["tests"]) or "None"))]),
-                ("Verification", [("Image", proposal["image"]),
+                ("Verification", [("Workflow", execution_kind(ticket, args.workflow)),
+                                   ("Image", proposal["image"]),
                                    ("Arguments", json.dumps(proposal["verificationCommand"], ensure_ascii=True)),
-                                   ("Network", "Disabled inside the container"), ("Base", base[:12])]),
+                                   ("Network", "Disabled inside the container"), ("Base", base[:12]),
+                                   *((key.title(), json.dumps(command, ensure_ascii=False))
+                                     for key, command in proposal.get("verificationChecks", {}).items())]),
             ], accent="yellow")
             if not confirm_execution(clean(key)):
                 agent.terminal.status("Execution cancelled", "The ticket is still a draft.", style="yellow")
@@ -2380,7 +2697,8 @@ def run_project(args, repository, parser):
                 if proposal is None:
                     return
                 current_project = execution_project(ticket, proposal)
-                current_workspace = Workspace(path, proposal["image"], proposal["verificationCommand"])
+                current_workspace = Workspace(path, proposal["image"], proposal["verificationCommand"],
+                                              proposal.get("verificationChecks"))
             elif not args.image:
                 raise ValueError("Configure a trusted verification image with --image")
             permissions = settings.get("permissions", {})
@@ -2454,7 +2772,7 @@ def run_project(args, repository, parser):
                 def current_stage():
                     return workflow_checkpoints.get(key, {}).get("workflow", {}).get("stage")
 
-                with agent.measure_ticket(key, args.workflow, resume, current_stage):
+                with agent.measure_ticket(key, execution_kind(ticket, args.workflow), resume, current_stage):
                     commit = implementation(agent, current_workspace, base, current_project, ticket,
                                             resume=resume, save_checkpoint=save_checkpoint, **workflow_options)
             except VerificationEnvironmentError as error:
@@ -2919,7 +3237,7 @@ def run_project(args, repository, parser):
                             save_state()
                             agent.terminal.status("Verification paused", "No network access was granted.", style="yellow")
                             continue
-                        if choice.get("action") == "retry_saved_coder":
+                        if choice.get("action") in ("retry_saved_coder", "retry_saved_writer"):
                             progress.update(stage="planner-escalation", operatorResponse=None, plannerRecoveryUsed=True)
                             save_state()
                             agent.terminal.status("Ticket paused", "The saved checkpoint was kept.", style="yellow")
