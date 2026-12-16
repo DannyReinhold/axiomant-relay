@@ -479,6 +479,12 @@ the Coder with a smoke check or an existing suite. `classic` and `repair` run
 test-first, with a reproducer for a repair. The first user-facing milestone
 should run through the normal entry point with the infrastructure it needs.
 
+When an approved npm test command needs a manifest on a new project,
+the harness prepares the test tooling first, using only approved setup
+paths. Product behavior still goes through the red and green gates.
+A build command belongs in the green quality checks when the tests need
+to run on their own before implementation.
+
 For test-first execution, approve an actual test command. Common supported
 runners include Node's test runner, Vitest, pytest, unittest and Maven.
 For Node tests, use `node --test` with the relevant files or directories.
@@ -494,7 +500,9 @@ and `--progress-extensions` for the maximum number of extra intervals per
 writer attempt. `--ticket-model-call-budget` caps requests across roles per
 ticket attempt. If the work needs a recovery decision, staged changes
 are kept and the Planner evaluates the checkpoint before involving the
-operator. Review notes marked minor or suggestion need no repair.
+operator. Routine repair escalations receive up to two scoped automatic
+retries. Exhaustion leaves a checkpoint and a blocker report. A retry in
+the current scope does not require an operator choice. Review notes marked minor or suggestion need no repair.
 
 `ticket-metrics.jsonl` contains attempt timings, tool failure rates, review
 rework, gate evidence, first implementation edit and first green verification.

@@ -21,6 +21,13 @@ class VerificationContractTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "test filters"):
             validated_execution_plan({**plan, "verificationCommand": ["node", "--test", "--test-only"]}, {})
 
+    def test_build_first_npm_shell_proposal_splits_red_and_green_checks(self):
+        plan = {"implementation": ["package.json", "src"], "tests": ["tests"], "image": "node:20",
+                "verificationCommand": ["sh", "-c", "npm run build && npm test"]}
+        validated = validated_execution_plan(plan, {})
+        self.assertEqual(validated["verificationCommand"], ["npm", "test"])
+        self.assertEqual(validated["verificationChecks"], {"quality": ["npm", "run", "build"]})
+
     def test_execution_evidence_uses_actual_test_counts(self):
         self.assertEqual(acceptance_evidence("Error: missing index.html"), 0)
         self.assertEqual(acceptance_evidence("# tests 2\n# skipped 1\n# todo 1\n"), 0)
@@ -42,7 +49,11 @@ class VerificationContractTest(unittest.TestCase):
     def test_test_budget_recovery_resumes_staged_tests_without_duplicate_changes(self):
         self.run_ticket(["node", "--test", "tests/feature.test.cjs"], expect_complete=True, exhaust_test=True)
 
-    def run_ticket(self, command, *, expect_complete, exhaust_test=False):
+    @unittest.skipUnless(shutil.which("node") and shutil.which("npm"), "Node.js and npm are required")
+    def test_empty_npm_project_prepares_tooling_then_runs_real_red_and_green(self):
+        self.run_ticket(["npm", "test"], expect_complete=True, prepare_npm=True)
+
+    def run_ticket(self, command, *, expect_complete, exhaust_test=False, prepare_npm=False):
         roles = []
         checks = []
 
@@ -62,12 +73,22 @@ class VerificationContractTest(unittest.TestCase):
             workspace.git("-c", "user.name=Test", "-c", "user.email=test@example.com",
                           "commit", "--allow-empty", "-m", "Start")
             base = workspace.git("rev-parse", "HEAD").strip()
-            project = {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}}
+            paths = ["index.html", "package.json"] if prepare_npm else ["index.html"]
+            project = {"owners": {"game": {"tests": ["tests"], "implementation": paths}}}
             ticket = {"id": "T", "owner": "game", "userOutcome": "Open the board"}
 
             def run(role, context, tools, **options):
                 roles.append(role)
-                if role == "test-engineer":
+                if role == "bootstrap":
+                    self.assertTrue(prepare_npm)
+                    self.assertEqual(context["allowedPaths"], ["package.json"])
+                    tools["edit_text"][1](path="package.json", old_text="",
+                                          new_text='{"scripts":{"test":"node --test tests/feature.test.cjs"}}')
+                    tools["submit_work"][1](summary="Set up the test command")
+                elif role == "test-engineer":
+                    if prepare_npm:
+                        self.assertTrue((workspace.path / "package.json").is_file())
+                        self.assertFalse((workspace.path / "index.html").exists())
                     if roles.count(role) == 2:
                         self.assertIn("saved from this unfinished attempt", context["resumeGuidance"])
                         self.assertTrue((workspace.path / "tests/feature.test.cjs").exists())
@@ -99,7 +120,7 @@ class VerificationContractTest(unittest.TestCase):
             agent.run.side_effect = run
             if expect_complete:
                 implementation(agent, workspace, base, project, ticket)
-                expected = ["test-engineer", "planner-recovery"] if exhaust_test else []
+                expected = ["test-engineer", "planner-recovery"] if exhaust_test else ["bootstrap"] if prepare_npm else []
                 self.assertEqual(roles, [*expected, "test-engineer", "test-reviewer", "coder", "reviewer"])
                 self.assertEqual(checks, [1, 0])
             else:

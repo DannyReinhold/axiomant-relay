@@ -61,6 +61,14 @@ def validated_execution_plan(value, ticket, image_override=None, *, workflow="cl
     if not isinstance(checks, dict) or set(checks) - {"smoke", "regression", "quality"}:
         raise ValueError("Optional verificationChecks may contain smoke, regression and quality commands.")
     checks = {category: validate_command(args) for category, args in checks.items()}
+    if not bootstrap and not direct and command[:2] == ["sh", "-c"] and len(command) == 3:
+        # Split this common proposal so the red gate reaches npm test and build runs on green.
+        if re.fullmatch(r"npm run build\s*&&\s*npm (?:run )?test", command[2].strip()):
+            command = ["npm", "test"]
+            build = ["npm", "run", "build"]
+            if checks.get("quality", build) != build:
+                raise ValueError("List npm test as the primary command and preserve the build in verificationChecks.")
+            checks["quality"] = build
     if not bootstrap and not direct and not acceptance_runner(command):
         raise ValueError("A test-first ticket requires a test runner in verificationCommand. "
                          "For project setup use a bootstrap ticket with a smoke check. "

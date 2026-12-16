@@ -1531,8 +1531,9 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             role_context["reviewCodeFindings"] = code_findings
         if role == "test-engineer" and allow_unchanged:
             role_context["resumeGuidance"] = (
-                "The index contains test changes saved from this unfinished attempt. Inspect them and finish only "
-                "what remains. If the suite already meets the ticket, use submit_work without further edits."
+                "The index contains test changes saved from this unfinished attempt or an earlier review round. "
+                "Inspect them and finish only what remains. If the suite already meets the ticket, use submit_work "
+                "without further edits. The gate and reviewer still have to approve the result."
             )
         if direct:
             role_context["workflowGuidance"] = (
@@ -1793,6 +1794,17 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 continue
             implementation_paths.append(ExactWritePath(filename))
             agent.event("harness", "permissions.implementation_file", {**run_info, "path": filename})
+    if (isinstance(workspace, Workspace) and not bootstrap and not direct
+            and acceptance_runner(verification["command"]) == "npm"
+            and matches("package.json", implementation_paths)
+            and not matches("package.json", all_tests)):
+        # Inspect the saved snapshot on resume before deciding whether the runner needs setup.
+        candidate = state["head"]
+        tracked_manifest = workspace.git("ls-tree", "--name-only", candidate, "--", "package.json").strip()
+        stage = state["stage"]
+        if not tracked_manifest and stage in ("test-engineer", "test-gate", "test-reviewer"):
+            state.update(stage="test-setup", stageAfterTestSetup=stage)
+
     if resume:
         workspace.git("reset", "--hard", state["head"])
         recovery = legacy_recovery_stage(state)
@@ -1876,9 +1888,13 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
 
     def write_tests(stage, head, forbidden):
         original = state.get("testWorkBase") or head
+        feedback = state["feedback"]
+        existing_test_work = isinstance(feedback, dict) and feedback.get("source") == "plannerRecovery" and any(
+            matches(path, owner["tests"]) for path in workspace.changes(initial) if path
+        )
         try:
-            commit, report, _ = write("test-engineer", head, owner["tests"], forbidden, state["feedback"],
-                                      allow_unchanged=original != head)
+            commit, report, _ = write("test-engineer", head, owner["tests"], forbidden, feedback,
+                                      allow_unchanged=original != head or existing_test_work)
         except (ModelError, KeyboardInterrupt) as error:
             if (save_checkpoint or isinstance(error, WriterProgressEscalation)) and any(workspace.changes(head)):
                 workspace.gate(head, owner["tests"], forbidden)
@@ -1900,12 +1916,13 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
     def recover():
         escalation = state["escalation"]
         stage = state["recoveryStage"]
-        role = "test-engineer" if stage in ("test-engineer", "test-repair") else stage
+        role = {"test-repair": "test-engineer", "test-setup": "bootstrap"}.get(stage, stage)
         environment_blocked = escalation["source"] == "verification-environment"
         blocked_command = (escalation.get("verificationGate") or {}).get("command") or verification["command"]
         can_prepare_npm = (environment_blocked and npm_verifier(blocked_command)
                            and (workspace.path / "package.json").is_file()
-                           and bool(re.search(r"\b(?:ENOTCACHED|EAI_AGAIN|ENOTFOUND|ENETUNREACH)\b",
+                           and bool(re.search(r"\b(?:ENOTCACHED|EAI_AGAIN|ENOTFOUND|ENETUNREACH)\b"
+                                              r"|\b(?:vitest|jest|tsc|vite): (?:not found|command not found)",
                                               escalation["findings"])))
         def pause_for_choice(choice):
             advance("operator-decision", operatorDecision=choice, operatorResponse=None, operatorRecoveryReopened=False)
@@ -1921,7 +1938,15 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             pause_for_choice(npm_download_choice(escalation["findings"]))
 
         operator_selected = response.get("selectedOption") is not None
-        can_retry = not environment_blocked and (operator_selected or not state.get("plannerRecoveryUsed"))
+        routine_repair = escalation["source"] in ("test-progress", "bootstrap-progress", "progress-reviewer") or (
+            escalation["findings"].startswith(("Repeated test rework.", "Test repair budget exhausted.",
+                                               "Repeated implementation rework.", "Implementation repair budget exhausted.",
+                                               "Verification gate still failing after three Coder attempts."))
+        )
+        retries = state.get("technicalRecoveries", 0)
+        can_retry = not environment_blocked and (
+            operator_selected or (retries < 2 if routine_repair else not state.get("plannerRecoveryUsed"))
+        )
         destinations = {role: stage} if can_retry else {}
         if "coder" in destinations and not direct and owner.get("tests"):
             destinations["test-engineer"] = "test-repair"
@@ -1970,7 +1995,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         tools["submit_recovery"] = (decision_tool, submit)
         choice = {}
 
-        tools["ask_operator"] = operator_question_tool(choice.update)
+        if not routine_repair:
+            tools["ask_operator"] = operator_question_tool(choice.update)
 
         def request_path(path, reason):
             path = validate_additional_write_path(path, ticket["owner"], project["owners"],
@@ -1979,7 +2005,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             choice.update(action="grant_write_path", writePath=path)
             return "Operator path approval requested"
 
-        stop_after = ("submit_recovery", "ask_operator")
+        stop_after = ("submit_recovery",) if routine_repair else ("submit_recovery", "ask_operator")
         if environment_blocked or recovery_stage(escalation["source"]) in ("coder", "bootstrap"):
             tools["request_write_path"] = (
                 tool("request_write_path", "Request one concrete implementation file via a numbered approval. "
@@ -2002,18 +2028,16 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         if response.get("action") == retry_action and response.get("selectedOption") == 1 and role in destinations:
             submit(role, "Inspect the saved work and verify it if needed. "
                   "Use the evidence to finish the smallest remaining change within the approved paths.")
+        elif routine_repair and not destinations:
+            verdict.update(decision="operator", guidance="Automatic repair attempts are exhausted. The checkpoint was kept.")
         else:
             try:
                 agent.run("planner-recovery", recovery_context, tools, stop_after=stop_after)
             except ModelError as error:
-                if role in WRITER_ROLES and not environment_blocked and not operator_selected:
-                    pause_for_choice({
-                        "question": f"Planner recovery could not decide. {error} "
-                                    f"Authorize one more {role} attempt with the existing write scope and checks?",
-                        "options": [f"Retry {role} once from the saved checkpoint", "Keep the ticket paused"],
-                        "action": retry_action,
-                    })
                 verdict.update(decision="operator", guidance=f"Planner could not decide: {error}")
+        if routine_repair and role in destinations and verdict.get("decision", "operator") == "operator" and not choice:
+            verdict.update(decision=role, guidance="Use the recorded findings to finish the smallest remaining repair "
+                           "within the approved paths. Preserve accepted work and unchanged acceptance criteria.")
         if choice:
             pause_for_choice(choice)
         if can_prepare_npm:
@@ -2031,6 +2055,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         agent.terminal.result("Planner", f"RETRY {verdict['decision'].upper()}", verdict["guidance"],
                               accent="yellow", markdown=True)
         destination = destinations[verdict["decision"]]
+        if routine_repair:
+            state["technicalRecoveries"] = retries + 1
         advance(destination, plannerRecoveryTarget=destination, operatorResponse=None, feedback={
             **(evidence or {}), "source": "plannerRecovery", "findings": escalation["findings"],
             "plannerGuidance": verdict["guidance"], "operatorDecision": response.get("answer"),
@@ -2084,6 +2110,44 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 escalate(stage, "Bootstrap verification failed.", result)
             else:
                 advance("complete")
+        elif stage == "test-setup":
+            setup_paths = [ExactWritePath(path) for path in (
+                "package.json", "package-lock.json", "tsconfig.json", "tsconfig.node.json",
+                "vite.config.ts", "vite.config.js", "vitest.config.ts", "vitest.config.js",
+            ) if matches(path, implementation_paths) and not matches(path, all_tests)]
+            guidance = {
+                "task": "Make the approved npm test command runnable before the test-first phase. "
+                        "Create only runner configuration and the dependency manifest within allowedPaths. "
+                        "Use the approved technology. Leave acceptance tests and product behavior to later roles. "
+                        "Do not run the product build now. A missing product module is intentional in the red phase.",
+                "recovery": state.get("feedback"),
+            }
+            try:
+                commit, _, _ = write("bootstrap", head, setup_paths, all_tests, guidance,
+                                     allow_unchanged=bool(state.get("testSetupHead")))
+            except WriterProgressEscalation as error:
+                if any(workspace.changes(head)):
+                    workspace.gate(head, setup_paths, all_tests)
+                    workspace.git("-c", "user.name=Relay Harness", "-c", "user.email=harness@localhost",
+                                  "-c", "core.hooksPath=/dev/null", "commit", "-m", f"{ticket['id']}: test setup checkpoint")
+                    state["head"] = workspace.git("rev-parse", "HEAD").strip()
+                    state["testSetupHead"] = state["head"]
+                escalate("bootstrap-progress", str(error), retry_stage="test-setup")
+                continue
+            try:
+                manifest = json.loads(workspace.git("show", f"{commit}:package.json"))
+                if not isinstance(manifest.get("scripts", {}).get("test"), str):
+                    raise ValueError("Missing package.json scripts.test")
+            except (subprocess.CalledProcessError, ValueError, AttributeError) as error:
+                state["head"] = commit
+                state["testSetupHead"] = commit
+                escalate("bootstrap-progress", f"The test setup must declare a runnable npm test script. {error}",
+                         retry_stage="test-setup")
+                continue
+            next_stage = state.pop("stageAfterTestSetup", "test-engineer")
+            if next_stage == "test-reviewer":
+                next_stage = "test-gate"
+            advance(next_stage, head=commit, feedback=state.get("feedback", ""))
         elif stage == "test-engineer":
             written = write_tests(stage, head, ())
             if written is None:
