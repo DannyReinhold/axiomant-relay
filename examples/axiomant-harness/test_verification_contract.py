@@ -115,14 +115,16 @@ class VerificationContractTest(unittest.TestCase):
             self.assertEqual(checkpoints[-1]["stage"], "complete")
             self.assertEqual(calls, ["bootstrap", "verify", "verify", "bootstrap", "verify"])
 
-    def test_npm_permission_is_explicit_at_execution_approval(self):
+    def test_execution_approval_names_the_npm_permission(self):
         grant = Mock()
-        with patch("builtins.input", return_value=""):
-            self.assertTrue(confirm_execution("T", allow_npm=grant))
+        with patch("builtins.input", return_value="n") as prompt:
+            self.assertFalse(confirm_execution("T", allow_npm=grant))
+        prompt.assert_called_once_with("Run T and allow npm downloads for this project? [Y/n] ")
         grant.assert_not_called()
-        with patch("builtins.input", return_value="npm"):
-            self.assertTrue(confirm_execution("T", allow_npm=grant))
-        grant.assert_called_once_with()
+        for answer in ("y", ""):
+            with patch("builtins.input", return_value=answer):
+                self.assertTrue(confirm_execution("T", allow_npm=grant))
+        self.assertEqual(grant.call_count, 2)
 
     def test_browser_setup_prepares_dependencies_before_test_owned_configuration(self):
         calls = []

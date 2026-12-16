@@ -2881,7 +2881,7 @@ def run_project(args, repository, parser):
                 proposal["verificationCommand"], *proposal.get("verificationChecks", {}).values()
             )]
             if not any(npm_verifier(command) for command in commands) or (
-                settings.get("permissions", {}).get("npm-download") == "allow"
+                settings.get("permissions", {}).get("npm-download") in ("allow", "ask")
             ):
                 return confirm_execution(label)
 
@@ -2891,8 +2891,8 @@ def run_project(args, repository, parser):
                 agent.event("operator", "permissions.npm_download_preapproved", {"execution": label})
 
             agent.terminal.status("npm downloads",
-                "Type npm to approve execution and allow dependency downloads for this project. "
-                "With Enter, cache misses still ask. Tests always run offline.")
+                "The grant applies to dependency preparation in this project. Tests run offline. "
+                "Use /permissions npm-download ask to keep separate approvals for cache misses.")
             return confirm_execution(label, allow_npm=allow_npm)
 
         def select_execution(ticket, *, reuse_approved=False, prepare_only=False, predecessor_plans=None):

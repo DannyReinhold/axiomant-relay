@@ -178,17 +178,17 @@ def execution_project(ticket, proposal):
 
 
 def confirm_execution(ticket_id, *, allow_npm=None):
+    question = (f"Run {ticket_id} and allow npm downloads for this project?"
+                if allow_npm else f"Apply these settings and run {ticket_id}?")
     while True:
         try:
-            choices = " [Y/n/npm] " if allow_npm else " [Y/n] "
-            answer = input(f"Apply these settings and run {ticket_id}?" + choices).strip().casefold()
+            answer = input(question + " [Y/n] ").strip().casefold()
         except (EOFError, KeyboardInterrupt):
             return False
         if answer in ("", "y", "yes"):
+            if allow_npm:
+                allow_npm()
             return True
         if answer in ("n", "no"):
             return False
-        if answer == "npm" and allow_npm:
-            allow_npm()
-            return True
-        print("Please enter y, n or npm." if allow_npm else "Please enter y or n.")
+        print("Please enter y or n.")
