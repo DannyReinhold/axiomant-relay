@@ -58,6 +58,27 @@ def browser_command(plan):
     )
 
 
+def playwright_config(command):
+    if acceptance_runner(command) != "playwright":
+        return None
+    for index, arg in enumerate(command[3:], start=3):
+        if arg in ("--config", "-c"):
+            if index + 1 == len(command):
+                raise ValueError("Playwright --config requires a path.")
+            return validate_write_path(command[index + 1].removeprefix("./"), "Playwright config")
+        if arg.startswith("--config="):
+            return validate_write_path(arg.split("=", 1)[1].removeprefix("./"), "Playwright config")
+    return None
+
+
+def validate_bootstrap_criteria(ticket, *, required=False):
+    evidence = criterion_checks(ticket, required=required)
+    if ticket.get("kind") == "bootstrap" and any(item["gate"] == "browser" for item in evidence.values()):
+        raise ValueError("Bootstrapping prepares tooling. Put browser acceptance criteria in a classic ticket "
+                         "with a Test Engineer; it can depend on a setup-only bootstrap ticket.")
+    return evidence
+
+
 def validated_execution_plan(value, ticket, image_override=None, *, workflow="classic"):
     if not isinstance(value, dict):
         raise ValueError("Execution proposal must be a JSON object")
@@ -123,8 +144,11 @@ def validated_execution_plan(value, ticket, image_override=None, *, workflow="cl
     primary_runner = acceptance_runner(command)
     available.add("acceptance" if primary_runner else "smoke")
     if primary_runner == "playwright":
+        playwright_config(command)
         available.add("browser")
-    for key, verification in criterion_checks(ticket).items():
+    if "browser" in checks:
+        playwright_config(checks["browser"])
+    for key, verification in validate_bootstrap_criteria(ticket).items():
         if verification["gate"] not in available:
             raise ValueError(f"Acceptance criterion {key} requires the {verification['gate']} gate before approval.")
     if "browser" in available and not image.startswith("mcr.microsoft.com/playwright:") and image_override is None:
@@ -153,14 +177,18 @@ def execution_project(ticket, proposal):
 
 
 
-def confirm_execution(ticket_id):
+def confirm_execution(ticket_id, *, allow_npm=None):
     while True:
         try:
-            answer = input(f"Apply these settings and run {ticket_id}? [Y/n] ").strip().casefold()
+            choices = " [Y/n/npm] " if allow_npm else " [Y/n] "
+            answer = input(f"Apply these settings and run {ticket_id}?" + choices).strip().casefold()
         except (EOFError, KeyboardInterrupt):
             return False
         if answer in ("", "y", "yes"):
             return True
         if answer in ("n", "no"):
             return False
-        print("Please enter y or n.")
+        if answer == "npm" and allow_npm:
+            allow_npm()
+            return True
+        print("Please enter y, n or npm." if allow_npm else "Please enter y or n.")

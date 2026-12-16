@@ -22,7 +22,7 @@ import uuid
 from chat_input import ChatInput
 from model_stream import ModelError, ModelOutputLimit, Progress, RepeatedModelOutput, check_finish_reason, read_stream
 from context_budget import ContextBudget, compact_history, dump, redact_images
-from execution_plan import browser_command, criterion_checks, IMAGE_REFERENCE, confirm_execution, execution_project, validate_write_path, validated_execution_plan
+from execution_plan import browser_command, criterion_checks, playwright_config, validate_bootstrap_criteria, IMAGE_REFERENCE, confirm_execution, execution_project, validate_write_path, validated_execution_plan
 from terminal import Terminal, clean
 from patch_format import normalize_patch
 from verification_contract import browser_evidence, acceptance_evidence, acceptance_runner, uncovered_test_suites
@@ -266,7 +266,15 @@ class Workspace:
         self.allow_npm_download = False
         if not self.image or not IMAGE_REFERENCE.fullmatch(self.image):
             raise VerificationEnvironmentError("npm provisioning requires a valid base image")
-        files = {manifest.name: manifest.read_bytes()}
+        try:
+            dependency_manifest = json.loads(manifest.read_text(encoding="utf-8-sig"))
+            if not isinstance(dependency_manifest, dict):
+                raise ValueError("package.json must contain an object")
+        except (ValueError, UnicodeError) as error:
+            raise VerificationEnvironmentError(f"Invalid npm manifest: {error}") from error
+        # The installer ignores lifecycle scripts. Exclude them from its input and cache identity.
+        dependency_manifest.pop("scripts", None)
+        files = {manifest.name: json.dumps(dependency_manifest, sort_keys=True, ensure_ascii=False).encode("utf-8")}
         installer = "install"
         for name in ("npm-shrinkwrap.json", "package-lock.json"):
             lock = self.path / name
@@ -1222,7 +1230,7 @@ def plan(agent, workspace, base, project, history, drafts, memory=None, *, escal
             raise ValueError("Choose kind bootstrap, classic, direct or repair")
         if kind == "bootstrap" and project is not None and owner != project.get("bootstrapOwner"):
             raise ValueError("Use the configured bootstrap owner for a bootstrap ticket")
-        criterion_checks(ticket, required=True)
+        validate_bootstrap_criteria(ticket, required=True)
         drafts[ticket["id"]] = ticket
         return {"draft": ticket["id"], "awaitingOperatorApproval": True}
 
@@ -1334,6 +1342,15 @@ def propose_execution(agent, workspace, base, ticket, image, earlier, unavailabl
                     raise ValueError("Preserve the inherited browser regression command.")
                 proposed["verificationChecks"] = {**checks, "browser": inherited_browser}
         validated = validated_execution_plan(proposed, ticket, image, workflow=workflow)
+        config = playwright_config(browser_command(validated) or validated["verificationCommand"])
+        if config and isinstance(workspace, Workspace):
+            planned_paths = [*validated["implementation"], *validated["tests"]]
+            for predecessor in predecessor_plans or []:
+                planned_paths.extend(predecessor["execution"]["implementation"])
+                planned_paths.extend(predecessor["execution"]["tests"])
+            tracked = workspace.git("ls-tree", "--name-only", base, "--", config).strip()
+            if not tracked and not matches(config, planned_paths):
+                raise ValueError(f"Playwright config {config} needs an owner in the implementation or test scope.")
         if locked_scope is not None:
             for field in ("implementation", "tests"):
                 if set(validated[field]) != set(locked_scope[field]):
@@ -1566,8 +1583,9 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 return {"verificationBlocked": True, "environmentError": str(error),
                         "command": verification["command"], "checkpoint": "The harness will save work and retry this check."}
 
-        tools["verify"] = (tool("verify", "Run the exact verification command from context.verification in the approved image"),
-                           verify_during_work)
+        if state["stage"] != "test-setup":
+            tools["verify"] = (tool("verify", "Run the exact verification command from context.verification in the approved image"),
+                               verify_during_work)
         tools["submit_work"] = (tool("submit_work", "Finish this role with a concise handoff", "summary"), submit_work)
         can_object = (role == "coder" and not direct and isinstance(feedback, dict)
                       and feedback.get("exitCode", 0) != 0)
@@ -1589,6 +1607,13 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             role_context["approvedTests"] = approved_tests
         if code_findings:
             role_context["reviewCodeFindings"] = code_findings
+        if role == "test-engineer":
+            config = playwright_config(verification["command"])
+            if config and matches(config, allowed):
+                role_context["requiredTestConfiguration"] = (
+                    f"Create and maintain {config} in the test scope. The approved command depends on it. "
+                    "Use a local HTTP server and a test assertion to detect missing product artifacts in red."
+                )
         if role == "test-engineer" and allow_unchanged:
             role_context["resumeGuidance"] = (
                 "The index contains test changes saved from this unfinished attempt or an earlier review round. "
@@ -2233,18 +2258,23 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             else:
                 advance("complete")
         elif stage == "test-setup":
-            setup_paths = [ExactWritePath(path) for path in (
+            config = playwright_config(verification["command"])
+            setup_paths = [ExactWritePath(path) for path in dict.fromkeys(filter(None, (
                 "package.json", "package-lock.json", "tsconfig.json", "tsconfig.node.json",
                 "vite.config.ts", "vite.config.js", "vitest.config.ts", "vitest.config.js",
-                "playwright.config.ts", "playwright.config.js", "playwright.config.mjs",
-            ) if matches(path, implementation_paths) and not matches(path, all_tests)]
+                "playwright.config.ts", "playwright.config.js", "playwright.config.mjs", config,
+            ))) if matches(path, implementation_paths) and not matches(path, all_tests)]
             playwright = acceptance_runner(verification["command"]) == "playwright"
             guidance = {
                 "task": "Make the approved test command runnable before the test-first phase. "
                         "Create only runner configuration and the dependency manifest within allowedPaths. "
                         "Use the approved technology. Leave acceptance tests and product behavior to later roles. "
                         "Do not run the product build now. A missing product module is intentional in the red phase. "
-                        + ("Use an @playwright/test version matching the approved browser image." if playwright else ""),
+                        + ("Use an @playwright/test version matching the approved browser image. "
+                           "The harness provisions dependencies after this handoff. "
+                           "Never generate test-owned files through package scripts." if playwright else "")
+                        + (f" The Test Engineer owns the explicit browser config {config}." if config and
+                           matches(config, all_tests) else ""),
                 "recovery": state.get("feedback"),
             }
             try:
@@ -2272,10 +2302,24 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 escalate("bootstrap-progress", f"The test setup is incomplete. {error}",
                          retry_stage="test-setup")
                 continue
+            if playwright:
+                advance("test-setup-dependencies", head=commit)
+                continue
             next_stage = state.pop("stageAfterTestSetup", "test-engineer")
             if next_stage == "test-reviewer":
                 next_stage = "test-gate"
             advance(next_stage, head=commit, feedback=state.get("feedback", ""))
+        elif stage == "test-setup-dependencies":
+            try:
+                prepared = workspace.provision_npm()
+                if not prepared:
+                    raise VerificationEnvironmentError("ENOTCACHED: Playwright needs prepared npm dependencies.")
+            except VerificationEnvironmentError as error:
+                escalate("verification-environment", str(error),
+                         {"environmentError": str(error), "command": verification["command"]}, retry_stage=stage)
+                continue
+            next_stage = state.pop("stageAfterTestSetup", "test-engineer")
+            advance("test-gate" if next_stage == "test-reviewer" else next_stage)
         elif stage == "test-engineer":
             written = write_tests(stage, head, ())
             if written is None:
@@ -2832,6 +2876,25 @@ def run_project(args, repository, parser):
                 rows.append(("Browser", "Chromium and matching Playwright runner required"))
             return rows
 
+        def confirm_with_prerequisites(label, proposals):
+            commands = [command for proposal in proposals for command in (
+                proposal["verificationCommand"], *proposal.get("verificationChecks", {}).values()
+            )]
+            if not any(npm_verifier(command) for command in commands) or (
+                settings.get("permissions", {}).get("npm-download") == "allow"
+            ):
+                return confirm_execution(label)
+
+            def allow_npm():
+                settings.setdefault("permissions", {})["npm-download"] = "allow"
+                save_settings()
+                agent.event("operator", "permissions.npm_download_preapproved", {"execution": label})
+
+            agent.terminal.status("npm downloads",
+                "Type npm to approve execution and allow dependency downloads for this project. "
+                "With Enter, cache misses still ask. Tests always run offline.")
+            return confirm_execution(label, allow_npm=allow_npm)
+
         def select_execution(ticket, *, reuse_approved=False, prepare_only=False, predecessor_plans=None):
             key = ticket["id"]
             cached = execution_plans.get(key)
@@ -2884,7 +2947,8 @@ def run_project(args, repository, parser):
             missing_evidence = environment_pause and (
                 environment_pause["escalation"].get("verificationGate") or {}).get("missingAcceptanceEvidence")
             if environment_pause and not missing_evidence and not incompatible_verifier and (reuse_approved or args.image
-                or environment_pause.get("recoveryStage") == "writer-verification" or native_loader_failed(
+                or environment_pause.get("recoveryStage") in ("writer-verification", "test-setup-dependencies")
+                or native_loader_failed(
                 environment_pause["escalation"]["findings"]
             ) or (
                 (workspace.path / "package.json").is_file() and npm_verifier(approved_verifier["command"])
@@ -2946,7 +3010,7 @@ def run_project(args, repository, parser):
                                    *((key.title(), json.dumps(command, ensure_ascii=False))
                                      for key, command in proposal.get("verificationChecks", {}).items())]),
             ], accent="yellow")
-            if not confirm_execution(clean(key)):
+            if not confirm_with_prerequisites(clean(key), [proposal]):
                 agent.terminal.status("Execution cancelled", "The ticket is still a draft.", style="yellow")
                 agent.event("harness", "execution.cancelled", {"ticket": key})
                 return None
@@ -2958,6 +3022,7 @@ def run_project(args, repository, parser):
         def prepare_chain(target, chain):
             statuses = ticket_execution_status()
             proposals = {}
+            approval_plans = []
             rows = []
             for key in chain:
                 ticket = drafts[key]
@@ -2985,6 +3050,7 @@ def run_project(args, repository, parser):
                     owner = project["owners"][ticket["owner"]]
                     proposal = {"implementation": owner.get("implementation", []), "tests": owner.get("tests", []),
                                 "image": args.image, "verificationCommand": verification}
+                approval_plans.append(proposal)
                 rows.append((key, [
                     ("Title", ticket.get("title", key)),
                     ("Workflow", execution_kind(ticket, args.workflow)),
@@ -3004,7 +3070,7 @@ def run_project(args, repository, parser):
                                ("Verification", "Offline. Each ticket runs on the completed predecessor snapshot.")]),
                 *rows,
             ], accent="yellow")
-            if not confirm_execution(f"{clean(target)} and its open prerequisites"):
+            if not confirm_with_prerequisites(f"{clean(target)} and its open prerequisites", approval_plans):
                 agent.terminal.status("Execution cancelled", "The dependency chain was not started.", style="yellow")
                 agent.event("operator", "chain.cancelled", {"target": target, "tickets": chain})
                 return None

@@ -525,3 +525,15 @@ comes from, and the project's download policy. Cache resolution happens
 when the manifest is available. If a writer's verification hits a missing
 dependency, the harness checkpoints staged work. After a download approval,
 it retries the same command against that checkpoint before the writer resumes.
+
+
+Use a setup-only bootstrap ticket when browser tooling is shared across
+multiple features. A classic ticket with new browser tests can also prepare
+Playwright before the Test Engineer runs. Assign the Playwright configuration
+to its owner explicitly. For example, a config under an approved test path
+is written by the Test Engineer.
+
+On an npm-backed approval, entering `npm` authorizes project-wide dependency
+downloads and starts the run. Enter keeps the current policy. Dependency
+preparation stays isolated from the source checkout, and tests run offline.
+Changing only npm scripts does not invalidate the prepared dependency image.

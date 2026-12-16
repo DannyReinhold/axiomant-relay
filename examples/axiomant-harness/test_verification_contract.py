@@ -3,9 +3,9 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from execution_plan import validated_execution_plan
+from execution_plan import confirm_execution, validated_execution_plan
 from harness import PlannerEscalation, Workspace, WriterProgressEscalation, VerificationEnvironmentError, implementation, propose_execution
 from verification_contract import acceptance_evidence, browser_evidence, uncovered_node_tests
 
@@ -114,6 +114,67 @@ class VerificationContractTest(unittest.TestCase):
             self.assertEqual(final, saved["head"])
             self.assertEqual(checkpoints[-1]["stage"], "complete")
             self.assertEqual(calls, ["bootstrap", "verify", "verify", "bootstrap", "verify"])
+
+    def test_npm_permission_is_explicit_at_execution_approval(self):
+        grant = Mock()
+        with patch("builtins.input", return_value=""):
+            self.assertTrue(confirm_execution("T", allow_npm=grant))
+        grant.assert_not_called()
+        with patch("builtins.input", return_value="npm"):
+            self.assertTrue(confirm_execution("T", allow_npm=grant))
+        grant.assert_called_once_with()
+
+    def test_browser_setup_prepares_dependencies_before_test_owned_configuration(self):
+        calls = []
+
+        class Fixture(Workspace):
+            def preflight(self):
+                return {"status": "passed"}
+
+            def provision_npm(self):
+                calls.append("install")
+                self_outer.assertTrue((self.path / "package.json").exists())
+                self_outer.assertFalse((self.path / "tests/playwright.config.js").exists())
+                return "prepared"
+
+            def verify(self):
+                self_outer.assertTrue((self.path / "tests/playwright.config.js").exists())
+                red = not (self.path / "index.html").exists()
+                return {"exitCode": int(red), "log": "Running 1 test using 1 worker\n"
+                        "tests/smoke.spec.js:1\n" + ("  1 failed" if red else "  1 passed")}
+
+        self_outer = self
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Fixture(Path(directory), "mcr.microsoft.com/playwright:v1.48.2-noble",
+                                ["npx", "--no-install", "playwright", "test", "--config", "tests/playwright.config.js"])
+            workspace.git("init")
+            workspace.git("-c", "user.name=Test", "-c", "user.email=test@example.com",
+                          "commit", "--allow-empty", "-m", "Start")
+            base = workspace.git("rev-parse", "HEAD").strip()
+            project = {"owners": {"app": {"implementation": ["package.json", "index.html"], "tests": ["tests"]}}}
+
+            def run(role, context, tools, **options):
+                calls.append(role)
+                if role == "bootstrap":
+                    self.assertNotIn("verify", tools)
+                    self.assertEqual(context["allowedPaths"], ["package.json"])
+                    tools["edit_text"][1](path="package.json", old_text="",
+                                          new_text='{"devDependencies":{"@playwright/test":"1.48.2"}}')
+                elif role == "test-engineer":
+                    self.assertIn("tests/playwright.config.js", context["requiredTestConfiguration"])
+                    tools["append_test"][1](path="tests/playwright.config.js", text="export default {};")
+                    tools["append_test"][1](path="tests/smoke.spec.js", text="// fixture browser test")
+                elif role == "coder":
+                    tools["edit_text"][1](path="index.html", old_text="", new_text="<main>Chess</main>")
+                else:
+                    tools["submit_verdict"][1](decision="approve", findings="Browser test executed.")
+                    return
+                tools["submit_work"][1](summary="Done")
+
+            agent = Mock()
+            agent.run.side_effect = run
+            implementation(agent, workspace, base, project, {"id": "T", "owner": "app"})
+        self.assertEqual(calls, ["bootstrap", "install", "test-engineer", "test-reviewer", "coder", "reviewer"])
 
     def test_execution_evidence_uses_actual_test_counts(self):
         self.assertEqual(acceptance_evidence("Error: missing index.html"), 0)

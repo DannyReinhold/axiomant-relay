@@ -187,6 +187,8 @@ class VerificationTest(unittest.TestCase):
                 workspace.allow_npm_download = True
                 self.assertEqual(workspace.verify()["exitCode"], 0)
                 self.assertFalse(workspace.allow_npm_download)
+                (project / "package.json").write_text(
+                    '{"scripts":{"test":"vitest run"},"devDependencies":{"vitest":"2.0.5"}}', encoding="utf-8")
                 self.assertEqual(workspace.verify()["exitCode"], 0)
                 self.assertEqual(sum(call.args[0][1] == "build" for call in run.call_args_list), 1)
 
