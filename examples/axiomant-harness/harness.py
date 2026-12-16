@@ -22,10 +22,10 @@ import uuid
 from chat_input import ChatInput
 from model_stream import ModelError, ModelOutputLimit, Progress, RepeatedModelOutput, check_finish_reason, read_stream
 from context_budget import ContextBudget, compact_history, dump, redact_images
-from execution_plan import IMAGE_REFERENCE, confirm_execution, execution_project, validate_write_path, validated_execution_plan
+from execution_plan import browser_command, criterion_checks, IMAGE_REFERENCE, confirm_execution, execution_project, validate_write_path, validated_execution_plan
 from terminal import Terminal, clean
 from patch_format import normalize_patch
-from verification_contract import acceptance_evidence, acceptance_runner, uncovered_test_suites
+from verification_contract import browser_evidence, acceptance_evidence, acceptance_runner, uncovered_test_suites
 
 
 PROMPTS = json.loads(Path(__file__).with_name("workflows.json").read_text(encoding="utf-8"))
@@ -227,6 +227,14 @@ class Workspace:
                 **({"checks": self.checks} if self.checks else {})}
 
     def preflight(self):
+        if (acceptance_runner(self.verification) == "playwright" or "browser" in self.checks):
+            self.run_verifier_container(
+                'for dir in "${PLAYWRIGHT_BROWSERS_PATH:-/ms-playwright}"/chromium-* '
+                '"${PLAYWRIGHT_BROWSERS_PATH:-/ms-playwright}"/chromium_headless_shell-*; do '
+                'if test -d "$dir"; then exit 0; fi; done; '
+                'echo "Missing Chromium in the approved Playwright image" >&2; exit 127',
+                [],
+            )
         executable = self.verification[0]
         if "/" in executable and not executable.startswith("/"):
             return {"status": "deferred", "reason": "Repository-relative executable may be created by the ticket"}
@@ -1212,6 +1220,7 @@ def plan(agent, workspace, base, project, history, drafts, memory=None, *, escal
             raise ValueError("Choose kind bootstrap, classic, direct or repair")
         if kind == "bootstrap" and project is not None and owner != project.get("bootstrapOwner"):
             raise ValueError("Use the configured bootstrap owner for a bootstrap ticket")
+        criterion_checks(ticket, required=True)
         drafts[ticket["id"]] = ticket
         return {"draft": ticket["id"], "awaitingOperatorApproval": True}
 
@@ -1308,12 +1317,21 @@ def plan(agent, workspace, base, project, history, drafts, memory=None, *, escal
 
 
 def propose_execution(agent, workspace, base, ticket, image, earlier, unavailable=None, *,
-                      workflow="classic", locked_scope=None, predecessor_plans=None):
+                      workflow="classic", locked_scope=None, predecessor_plans=None, inherited_browser=None):
     proposal = {}
     blocker = None
 
     def submit(plan_json):
-        validated = validated_execution_plan(json.loads(plan_json), ticket, image, workflow=workflow)
+        proposed = json.loads(plan_json)
+        if inherited_browser and isinstance(proposed, dict):
+            checks = proposed.get("verificationChecks", {})
+            if not isinstance(checks, dict):
+                raise ValueError("verificationChecks must be an object.")
+            if proposed.get("verificationCommand") != inherited_browser:
+                if checks.get("browser", inherited_browser) != inherited_browser:
+                    raise ValueError("Preserve the inherited browser regression command.")
+                proposed["verificationChecks"] = {**checks, "browser": inherited_browser}
+        validated = validated_execution_plan(proposed, ticket, image, workflow=workflow)
         if locked_scope is not None:
             for field in ("implementation", "tests"):
                 if set(validated[field]) != set(locked_scope[field]):
@@ -1336,6 +1354,8 @@ def propose_execution(agent, workspace, base, ticket, image, earlier, unavailabl
     )
     context = {"ticket": ticket, "imageOverride": image, "previousOwnerPlan": earlier,
                "previousVerificationFailure": unavailable, "workflow": workflow}
+    if inherited_browser:
+        context["requiredBrowserRegression"] = inherited_browser
     if predecessor_plans:
         context["plannedPredecessors"] = predecessor_plans
         context["dependencyPlanning"] = (
@@ -1761,7 +1781,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         category = ("smoke" if stage == "bootstrap" or direct and not acceptance_runner(verification["command"])
                     else "acceptance")
         if category == "acceptance" and isinstance(workspace, Workspace):
-            executed = acceptance_evidence(result.get("log", ""))
+            count_tests = browser_evidence if acceptance_runner(verification["command"]) == "playwright" else acceptance_evidence
+            executed = count_tests(result.get("log", ""))
             known_files = [path for path in workspace.changes(initial) if matches(path, owner.get("tests", ()))
                            and re.search(r"(?:[._-](?:test|spec)\.[cm]?[jt]sx?|(?:^|/)test_[^/]+\.py|_test\.py|Tests?\.java)$", path)]
             omitted = uncovered_test_suites(verification["command"], known_files, result.get("log", ""))
@@ -1813,11 +1834,12 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                     escalate("verification-environment", str(error), {"command": arguments}, retry_stage=state["stage"])
                     return None
                 success = extra["exitCode"] == 0
-                if category == "regression":
-                    extra["testsExecuted"] = acceptance_evidence(extra["log"])
+                if category in ("regression", "browser"):
+                    count_tests = browser_evidence if category == "browser" else acceptance_evidence
+                    extra["testsExecuted"] = count_tests(extra["log"])
                     success = success and extra["testsExecuted"] > 0
                     if not extra["testsExecuted"]:
-                        extra["log"] += "\nNo regression test execution evidence."
+                        extra["log"] += f"\nNo {category} test execution evidence."
                 extra = {**extra, "category": category, "exitCode": extra["exitCode"] or (0 if success else 1)}
                 agent.event("verification", "build.completed",
                             {**extra, **run_info, "stage": stage, "commit": commit, "expected": "green",
@@ -1850,7 +1872,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             implementation_paths.append(ExactWritePath(filename))
             agent.event("harness", "permissions.implementation_file", {**run_info, "path": filename})
     if (isinstance(workspace, Workspace) and not bootstrap and not direct
-            and acceptance_runner(verification["command"]) == "npm"
+            and acceptance_runner(verification["command"]) in ("npm", "playwright")
             and matches("package.json", implementation_paths)
             and not matches("package.json", all_tests)):
         # Inspect the saved snapshot on resume before deciding whether the runner needs setup.
@@ -1977,7 +1999,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         can_prepare_npm = (environment_blocked and npm_verifier(blocked_command)
                            and (workspace.path / "package.json").is_file()
                            and bool(re.search(r"\b(?:ENOTCACHED|EAI_AGAIN|ENOTFOUND|ENETUNREACH)\b"
-                                              r"|\b(?:vitest|jest|tsc|vite): (?:not found|command not found)",
+                                              r"|\b(?:vitest|jest|tsc|vite|playwright): (?:not found|command not found)",
                                               escalation["findings"])))
         def pause_for_choice(choice):
             advance("operator-decision", operatorDecision=choice, operatorResponse=None, operatorRecoveryReopened=False)
@@ -2169,12 +2191,15 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             setup_paths = [ExactWritePath(path) for path in (
                 "package.json", "package-lock.json", "tsconfig.json", "tsconfig.node.json",
                 "vite.config.ts", "vite.config.js", "vitest.config.ts", "vitest.config.js",
+                "playwright.config.ts", "playwright.config.js", "playwright.config.mjs",
             ) if matches(path, implementation_paths) and not matches(path, all_tests)]
+            playwright = acceptance_runner(verification["command"]) == "playwright"
             guidance = {
-                "task": "Make the approved npm test command runnable before the test-first phase. "
+                "task": "Make the approved test command runnable before the test-first phase. "
                         "Create only runner configuration and the dependency manifest within allowedPaths. "
                         "Use the approved technology. Leave acceptance tests and product behavior to later roles. "
-                        "Do not run the product build now. A missing product module is intentional in the red phase.",
+                        "Do not run the product build now. A missing product module is intentional in the red phase. "
+                        + ("Use an @playwright/test version matching the approved browser image." if playwright else ""),
                 "recovery": state.get("feedback"),
             }
             try:
@@ -2191,12 +2216,15 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 continue
             try:
                 manifest = json.loads(workspace.git("show", f"{commit}:package.json"))
-                if not isinstance(manifest.get("scripts", {}).get("test"), str):
+                if playwright:
+                    if not any("@playwright/test" in manifest.get(group, {}) for group in ("dependencies", "devDependencies")):
+                        raise ValueError("Missing @playwright/test in package.json")
+                elif not isinstance(manifest.get("scripts", {}).get("test"), str):
                     raise ValueError("Missing package.json scripts.test")
             except (subprocess.CalledProcessError, ValueError, AttributeError) as error:
                 state["head"] = commit
                 state["testSetupHead"] = commit
-                escalate("bootstrap-progress", f"The test setup must declare a runnable npm test script. {error}",
+                escalate("bootstrap-progress", f"The test setup is incomplete. {error}",
                          retry_stage="test-setup")
                 continue
             next_stage = state.pop("stageAfterTestSetup", "test-engineer")
@@ -2740,6 +2768,20 @@ def run_project(args, repository, parser):
         def select_execution(ticket, *, reuse_approved=False, prepare_only=False, predecessor_plans=None):
             key = ticket["id"]
             cached = execution_plans.get(key)
+            predecessor_settings = {item["ticket"]["id"]: item["execution"] for item in predecessor_plans or []}
+            browser_commands = []
+            for predecessor in dependency_order(key, drafts, set())[:-1]:
+                settings_for_predecessor = predecessor_settings.get(predecessor) or (
+                    execution_plans.get(predecessor) or {}
+                ).get("settings", {})
+                inherited = browser_command(settings_for_predecessor)
+                if inherited and inherited not in browser_commands:
+                    browser_commands.append(inherited)
+            if len(browser_commands) > 1:
+                raise ValueError("This ticket inherits distinct browser suites. Consolidate them into one browser command.")
+            inherited_browser = next(iter(browser_commands), None)
+            if cached and inherited_browser and browser_command(cached["settings"]) != inherited_browser:
+                cached = None
             saved = workflow_checkpoints.get(key)
             identity = saved["identity"] if saved else {}
             same_checkpoint = (
@@ -2751,13 +2793,17 @@ def run_project(args, repository, parser):
             approved_verifier = identity.get("verification")
             incompatible_verifier = (ticket.get("kind") not in ("bootstrap", "direct") and args.workflow == "classic"
                                      and approved_verifier and not acceptance_runner(approved_verifier["command"]))
+            if approved_verifier and inherited_browser:
+                saved_browser = browser_command({"verificationCommand": approved_verifier["command"],
+                                                 "verificationChecks": approved_verifier.get("checks", {})})
+                incompatible_verifier = incompatible_verifier or saved_browser != inherited_browser
             if incompatible_verifier and progress and not environment_pause:
                 retry_stage = progress["stage"]
                 retry_stage = {"test-reviewer": "test-gate", "reviewer": "coder-gate",
                                "test-repair-review": "test-repair-gate"}.get(retry_stage, retry_stage)
                 progress.update(stage="verification-blocked", recoveryStage=retry_stage,
                                 escalation={"source": "verification-environment",
-                                            "findings": "Replace the saved smoke command with a test runner.",
+                                            "findings": "Update the saved verifier to satisfy the acceptance and required regression gates.",
                                             "verificationGate": None})
                 environment_pause = progress
                 save_state()
@@ -2806,6 +2852,8 @@ def run_project(args, repository, parser):
                     options["locked_scope"] = saved["identity"]["project"]["owners"][ticket["owner"]]
                 if predecessor_plans:
                     options["predecessor_plans"] = predecessor_plans
+                if inherited_browser:
+                    options["inherited_browser"] = inherited_browser
                 try:
                     proposal = propose_execution(agent, workspace, base, ticket, args.image, earlier, failure, **options)
                 except PlannerEscalation:
@@ -2820,6 +2868,8 @@ def run_project(args, repository, parser):
                 ("Write access", [("Implementation", "\n".join(proposal["implementation"])),
                                   ("Tests", ("Existing checks are read-only" if args.workflow == "direct" or ticket.get("kind") == "direct" else
                                              "\n".join(proposal["tests"]) or "None"))]),
+                ("Acceptance evidence", [(key, f"{value['gate']}: {value['evidence']}")
+                                         for key, value in criterion_checks(ticket).items()]),
                 ("Verification", [("Workflow", execution_kind(ticket, args.workflow)),
                                    ("Image", proposal["image"]),
                                    ("Arguments", json.dumps(proposal["verificationCommand"], ensure_ascii=True)),
@@ -2868,6 +2918,8 @@ def run_project(args, repository, parser):
                 rows.append((key, [
                     ("Title", ticket.get("title", key)),
                     ("Workflow", execution_kind(ticket, args.workflow)),
+                    *((criterion, f"{value['gate']}: {value['evidence']}")
+                      for criterion, value in criterion_checks(ticket).items()),
                     ("Implementation writes", ", ".join(proposal["implementation"])),
                     ("Test paths", (", ".join(proposal["tests"]) or "None") +
                      (" (read-only)" if execution_kind(ticket, args.workflow) == "direct" else "")),

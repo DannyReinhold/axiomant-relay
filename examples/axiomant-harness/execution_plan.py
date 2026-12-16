@@ -22,6 +22,42 @@ def validate_write_path(path, key="write"):
     return path
 
 
+GATES = ("acceptance", "browser", "smoke", "regression", "quality")
+
+
+def criterion_checks(ticket, *, required=False):
+    result = {}
+    seen = set()
+    for criterion in ticket.get("acceptance") or []:
+        if not isinstance(criterion, dict):
+            if required:
+                raise ValueError("Acceptance criteria need an ID and a verification object.")
+            continue
+        key = criterion.get("id")
+        evidence = criterion.get("verification")
+        if evidence is None and not required:
+            continue
+        if not isinstance(key, str) or not key or key in seen:
+            raise ValueError("Use unique nonempty acceptance criterion IDs.")
+        seen.add(key)
+        if (not isinstance(evidence, dict) or evidence.get("gate") not in GATES
+                or not isinstance(evidence.get("evidence"), str) or not evidence["evidence"].strip()):
+            raise ValueError(f"{key} needs verification with a gate and concrete evidence.")
+        description = " ".join(str(criterion.get(field, "")) for field in ("given", "when", "then"))
+        if re.search(r"in (?:the |a )?browser|browser console|console (?:has no )?errors|horizontal scroll",
+                     description, re.IGNORECASE) and evidence["gate"] != "browser":
+            raise ValueError(f"{key} describes browser behavior and requires the browser gate.")
+        result[key] = evidence
+    return result
+
+
+def browser_command(plan):
+    command = plan.get("verificationCommand") or []
+    return (plan.get("verificationChecks") or {}).get("browser") or (
+        command if command and acceptance_runner(command) == "playwright" else None
+    )
+
+
 def validated_execution_plan(value, ticket, image_override=None, *, workflow="classic"):
     if not isinstance(value, dict):
         raise ValueError("Execution proposal must be a JSON object")
@@ -58,8 +94,8 @@ def validated_execution_plan(value, ticket, image_override=None, *, workflow="cl
 
     command = validate_command(value.get("verificationCommand"))
     checks = value.get("verificationChecks", {})
-    if not isinstance(checks, dict) or set(checks) - {"smoke", "regression", "quality"}:
-        raise ValueError("Optional verificationChecks may contain smoke, regression and quality commands.")
+    if not isinstance(checks, dict) or set(checks) - {"smoke", "regression", "quality", "browser"}:
+        raise ValueError("Optional verificationChecks may contain browser, smoke, regression and quality commands.")
     checks = {category: validate_command(args) for category, args in checks.items()}
     if not bootstrap and not direct and command[:2] == ["sh", "-c"] and len(command) == 3:
         # Split this common proposal so the red gate reaches npm test and build runs on green.
@@ -80,6 +116,19 @@ def validated_execution_plan(value, ticket, image_override=None, *, workflow="cl
             "--passWithNoTests", "--test-only", "--skipTests", "-DskipTests", "-Dmaven.test.skip=true"
     ) for arg in command[1:]):
         raise ValueError("Acceptance verification must run the full selected suite.")
+
+    if "browser" in checks and acceptance_runner(checks["browser"]) != "playwright":
+        raise ValueError("The browser gate needs an offline Playwright test command: npx --no-install playwright test.")
+    available = set(checks)
+    primary_runner = acceptance_runner(command)
+    available.add("acceptance" if primary_runner else "smoke")
+    if primary_runner == "playwright":
+        available.add("browser")
+    for key, verification in criterion_checks(ticket).items():
+        if verification["gate"] not in available:
+            raise ValueError(f"Acceptance criterion {key} requires the {verification['gate']} gate before approval.")
+    if "browser" in available and not image.startswith("mcr.microsoft.com/playwright:") and image_override is None:
+        raise ValueError("Propose a pinned Playwright browser image, or supply a configured browser image with --image.")
 
     return {"implementation": implementation, "tests": tests, "image": image,
             "verificationCommand": command, **({"verificationChecks": checks} if checks else {})}

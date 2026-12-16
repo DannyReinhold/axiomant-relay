@@ -8,6 +8,8 @@ import shlex
 def acceptance_runner(command):
     executable = PurePosixPath(command[0]).name
     args = command[1:]
+    if args[:2] == ["--no-install", "playwright"] and executable == "npx" and args[2:3] == ["test"]:
+        return "playwright"
     if executable == "node" and args and args[0] == "--test":
         return "node"
     if executable == "npm" and (args[:1] == ["test"] or args[:2] == ["run", "test"]):
@@ -29,8 +31,18 @@ def plain_log(log):
     return re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", log).replace("\\", "/")
 
 
+def browser_evidence(log):
+    log = plain_log(log)
+    if not re.search(r"(?m)^Running \d+ tests? using ", log):
+        return 0
+    return sum(map(int, re.findall(r"(?m)^\s*(\d+) (?:passed|failed|flaky)\b", log)))
+
+
 def acceptance_evidence(log):
     log = plain_log(log)
+    browser_tests = browser_evidence(log)
+    if browser_tests:
+        return browser_tests
     counts = re.findall(r"(?m)^[#ℹ] tests (\d+)\s*$", log)
     if counts:
         skipped = re.findall(r"(?m)^[#ℹ] (?:skipped|todo) (\d+)\s*$", log)

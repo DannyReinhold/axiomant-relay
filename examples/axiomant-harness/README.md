@@ -509,3 +509,12 @@ rework, gate evidence, first implementation edit and first green verification.
 The metrics record provider costs only when the model endpoint reports them.
 An accepted user outcome records a workflow milestone. It does not measure
 when a person first used the application.
+
+
+New ticket drafts map each acceptance criterion to a verification gate and
+concrete evidence. The approval screen shows that mapping with the commands.
+Browser criteria use Playwright with a browser image and locally available
+runner dependencies. The final gate needs an executed browser test summary.
+For a first web feature, include a real HTTP startup and interaction check.
+Approved browser checks follow the dependency chain as regression checks.
+Already saved tickets without a mapping can still use their original plans.

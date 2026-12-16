@@ -6,8 +6,8 @@ import unittest
 from unittest.mock import Mock
 
 from execution_plan import validated_execution_plan
-from harness import PlannerEscalation, Workspace, WriterProgressEscalation, implementation
-from verification_contract import acceptance_evidence, uncovered_node_tests
+from harness import PlannerEscalation, Workspace, WriterProgressEscalation, implementation, propose_execution
+from verification_contract import acceptance_evidence, browser_evidence, uncovered_node_tests
 
 
 class VerificationContractTest(unittest.TestCase):
@@ -27,6 +27,38 @@ class VerificationContractTest(unittest.TestCase):
         validated = validated_execution_plan(plan, {})
         self.assertEqual(validated["verificationCommand"], ["npm", "test"])
         self.assertEqual(validated["verificationChecks"], {"quality": ["npm", "run", "build"]})
+
+    def test_browser_requirement_cannot_be_approved_with_only_unit_tests(self):
+        plan = {"implementation": ["index.html"], "tests": ["tests"], "image": "node:22",
+                "verificationCommand": ["node", "--test", "tests"]}
+        ticket = {"acceptance": [{"id": "A1", "then": "The board renders in the browser",
+                                  "verification": {"gate": "browser", "evidence": "32 visible figures"}}]}
+        with self.assertRaisesRegex(ValueError, "A1 requires the browser gate"):
+            validated_execution_plan(plan, ticket)
+        plan.update(image="mcr.microsoft.com/playwright:v1.56.1-noble",
+                    verificationChecks={"browser": ["npx", "--no-install", "playwright", "test"]})
+        self.assertEqual(validated_execution_plan(plan, ticket), plan)
+        ticket["acceptance"][0]["verification"]["gate"] = "acceptance"
+        with self.assertRaisesRegex(ValueError, "describes browser behavior"):
+            validated_execution_plan(plan, ticket)
+
+    def test_execution_planner_keeps_the_approved_browser_regression(self):
+        browser = ["npx", "--no-install", "playwright", "test", "tests/smoke.spec.ts"]
+        workspace = Mock()
+        agent = Mock()
+        def run(role, context, tools, **kwargs):
+            self.assertEqual(context["requiredBrowserRegression"], browser)
+            tools["propose_execution"][1](
+                '{"implementation":["src"],"tests":["tests/regression"],'
+                '"image":"mcr.microsoft.com/playwright:v1.56.1-noble",'
+                '"verificationCommand":["node","--test","tests/regression"]}'
+            )
+        agent.run.side_effect = run
+        proposal = propose_execution(agent, workspace, "base", {}, None, None, inherited_browser=browser)
+        self.assertEqual(proposal["verificationChecks"]["browser"], browser)
+        self.assertEqual(browser_evidence("Running 2 tests using 1 worker\n  2 passed (1.0s)"), 2)
+        self.assertEqual(browser_evidence("Running 1 test using 1 worker\n  1 skipped"), 0)
+        self.assertEqual(browser_evidence("# tests 24\n# pass 24"), 0)
 
     def test_execution_evidence_uses_actual_test_counts(self):
         self.assertEqual(acceptance_evidence("Error: missing index.html"), 0)

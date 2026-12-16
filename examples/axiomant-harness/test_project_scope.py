@@ -16,7 +16,8 @@ class PlanningScopeTest(unittest.TestCase):
 
         conversation = [{"role": "operator", "text": "Plan a maze game in one HTML file"}]
         ticket = {"id": "movement", "owner": "game", "title": "Playable movement",
-                  "specification": "Create a navigable maze", "acceptance": ["Arrow keys move the player"]}
+                  "specification": "Create a navigable maze", "acceptance": [{"id": "A1", "then": "Arrow keys move the player",
+                                  "verification": {"gate": "browser", "evidence": "Press an arrow and observe movement"}}]}
         drafts = {}
         result = plan(Planner(), None, None, None, conversation, drafts)
         self.assertEqual(result["draft"], "movement")
