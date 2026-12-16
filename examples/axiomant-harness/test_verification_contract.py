@@ -106,6 +106,12 @@ class VerificationContractTest(unittest.TestCase):
                     tools["edit_text"][1](path="index.html", old_text="", new_text="<main>board</main>")
                     tools["submit_work"][1](summary="Board implemented")
                 elif role.endswith("reviewer"):
+                    if role == "test-reviewer":
+                        self.assertEqual(context["changedTests"], ["tests/feature.test.cjs"])
+                        self.assertIn("board is usable", context["testDiff"])
+                        self.assertEqual(tools["list_files"][1](), "tests/feature.test.cjs")
+                        with self.assertRaisesRegex(ValueError, "Test review can read"):
+                            tools["read_file_lines"][1](path="index.html", start_line="1", line_count="1")
                     self.assertEqual(context["verificationGate"]["testsExecuted"], 1)
                     tools["submit_verdict"][1](decision="approve", findings="Board assertion exercised.")
                 elif role == "planner-recovery":

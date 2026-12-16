@@ -908,7 +908,16 @@ class Agent:
             if on_call_limit:
                 recent_calls = [*recent_calls[-4:], observation]
             active_tools = {recovery_tool: tools[recovery_tool]} if recovering_writer else tools
-            active_definitions = [tools[recovery_tool][0]] if recovering_writer else definitions
+            closing_review = role in ("test-reviewer", "progress-reviewer") and isinstance(stop_after, str) and (
+                turn == budget_end or set(tools) == {stop_after}
+            )
+            if closing_review:
+                active_tools = {stop_after: tools[stop_after]}
+                messages[0]["content"] += (
+                    "\nSubmit the verdict now from the evidence you have. If a material fact prevents a verdict, "
+                    "record an escalation with the specific evidence needed."
+                )
+            active_definitions = [definition for definition, _ in active_tools.values()]
             selected = self.budget.tool_context(messages, active_definitions)
             if compact_recovery:
                 recent_results = [result for call in recent_calls for result in call["toolResults"]][-4:]
@@ -927,6 +936,8 @@ class Agent:
             body = {"model": self.model, "messages": selected}
             if active_definitions:
                 body["tools"] = active_definitions
+            if closing_review:
+                body["tool_choice"] = {"type": "function", "function": {"name": stop_after}}
             if recovering_writer:
                 body["tool_choice"] = {"type": "function", "function": {"name": recovery_tool}}
                 if self.thinking_level != "provider":
@@ -936,7 +947,7 @@ class Agent:
                     message = self.request(role, turn, body)
                 except ModelError as error:
                     cause = error.__cause__
-                    if not recovering_writer or not isinstance(cause, HTTPError) or cause.code not in (400, 422):
+                    if not (recovering_writer or closing_review) or not isinstance(cause, HTTPError) or cause.code not in (400, 422):
                         raise
                     # Some compatible endpoints reject named tool choice or disabled thinking.
                     fallback = {key: value for key, value in body.items()
@@ -999,9 +1010,11 @@ class Agent:
                 compact_recovery = recovering_writer = False
             messages.append({"role": "assistant", **message})
             if not message.get("tool_calls"):
-                if on_call_limit and role in WRITER_ROLES and stop_after:
+                if (role == "test-reviewer" and stop_after and turn < budget_end) or (
+                        on_call_limit and role in WRITER_ROLES and stop_after):
                     messages.append({"role": "user", "content":
-                                     "Record the handoff with submit_work, or continue with the appropriate tool."})
+                                     f"Record the decision using {stop_after}." if role == "test-reviewer"
+                                     else "Record the handoff with submit_work, or continue with the appropriate tool."})
                     continue
                 return message.get("content") or ""
             for call in message["tool_calls"]:
@@ -1080,10 +1093,13 @@ class Agent:
                          "Use --model-call-budget to allow more calls for a role.")
 
 
-def read_tools(workspace, base):
-    def staged_text(path):
+def read_tools(workspace, base, *, changed_tests=None, test_paths=()):
+    def staged_text(path, *, bounded=False):
         if not path or path.startswith("/") or ".." in PurePosixPath(path).parts:
             raise ValueError("Use a repository-relative path")
+        if changed_tests is not None and path not in changed_tests and not (bounded and matches(path, test_paths)):
+            raise ValueError("Test review can read changed test files and bounded excerpts of in-scope test fixtures. "
+                             "Use the ticket contract and gate evidence for production behavior.")
         try:
             return workspace.git("show", f":{path}")
         except subprocess.CalledProcessError:
@@ -1096,18 +1112,31 @@ def read_tools(workspace, base):
             raise ValueError("Provide integer line numbers") from None
         if start < 1 or not 1 <= count <= 100:
             raise ValueError("Start at line 1 or later and request 1 to 100 lines")
-        lines = staged_text(path).split("\n")
+        lines = staged_text(path, bounded=True).split("\n")
         return {"startLine": start, "totalLines": len(lines), "text": "\n".join(
             lines[start - 1:start - 1 + count])[:6000]}
 
+    def read_diff():
+        if changed_tests is None:
+            return workspace.git("diff", "--cached", "--no-ext-diff", "--no-textconv", base)[:MAX_TEXT]
+        if not changed_tests:
+            return "(No test changes in this review round.)"
+        return workspace.git("diff", "--cached", "--no-ext-diff", "--no-textconv", base, "--",
+                             *(f":(literal){path}" for path in changed_tests))[:MAX_TEXT]
+
+    def list_files():
+        if changed_tests is not None:
+            return "\n".join(changed_tests)[:MAX_TEXT]
+        return workspace.git("ls-files")[:MAX_TEXT]
+
     return {
-        "list_files": (tool("list_files", "List tracked files"), lambda: workspace.git("ls-files")[:MAX_TEXT]),
+        "list_files": (tool("list_files", "List changed test files in test review, otherwise list tracked files"), list_files),
         "read_file": (tool("read_file", "Read a file from the current Git index, including staged changes", "path"),
                       lambda path: staged_text(path)[:MAX_TEXT]),
         "read_file_lines": (tool("read_file_lines", "Read a bounded line range from the Git index",
                                  "path", "start_line", "line_count"), read_lines),
         "read_diff": (tool("read_diff", "Read the staged diff against the input commit"),
-                      lambda: workspace.git("diff", "--cached", "--no-ext-diff", "--no-textconv", base)[:MAX_TEXT]),
+                      read_diff),
     }
 
 
@@ -1640,7 +1669,12 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 verdict["severity"] = severity
             return "Verdict recorded"
 
-        tools = read_tools(workspace, base)
+        changed_tests = None
+        if role == "test-reviewer":
+            changed_tests = [path for path in workspace.changes(base) if path and matches(path, owner.get("tests", ()))]
+            tools = read_tools(workspace, base, changed_tests=changed_tests, test_paths=owner.get("tests", ()))
+        else:
+            tools = read_tools(workspace, base)
         choices = ", ".join(sorted(valid))
         review_tool = tool("submit_verdict", f"Record one decision ({choices}) and concrete findings", "decision", "findings")
         review_tool["function"]["parameters"]["properties"].update(
@@ -1673,7 +1707,28 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             role_context["reviewMode"] = review_mode
         if code_findings:
             role_context["reviewCodeFindings"] = code_findings
-        agent.run(role, role_context, tools, stop_after=stop_after)
+        if changed_tests is not None:
+            role_context["changedTests"] = changed_tests
+            role_context["testDiff"] = tools["read_diff"][1]()[:12000]
+            feedback = state.get("feedback")
+            role_context["previousFindings"] = (
+                {key: str(feedback[key])[:2400] for key in ("findings", "plannerGuidance") if key in feedback}
+                if isinstance(feedback, dict) else str(feedback or "")[:2400]
+            )
+            role_context["reviewScope"] = (
+                "Review the submitted test diff against the ticket and gate. For a repair check the previous findings "
+                "against the new diff. Consult bounded test fixture lines only for a specific doubt. "
+                "Escalate with the exact missing evidence if it cannot be resolved from these inputs."
+            )
+        try:
+            agent.run(role, role_context, tools, stop_after=stop_after)
+        except ModelError as error:
+            if role != "test-reviewer":
+                raise
+            role_context["verdictRetry"] = str(error)
+        if not verdict and role == "test-reviewer":
+            retry_tools = {"submit_verdict": tools["submit_verdict"]}
+            agent.run(role, role_context, retry_tools, stop_after="submit_verdict")
         if not verdict:
             raise ValueError(f"{role} supplied no verdict")
         agent.event(role, "review.verdict", verdict)
@@ -2165,7 +2220,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 repair_tests("test-gate", {"source": "verificationGate", "expected": "red", **result}, result)
         elif stage == "test-reviewer":
             result = state["redGate"]
-            verdict = review(stage, state["report"], result, base=initial, head=head)
+            verdict = review(stage, state["report"], result, base=state.get("lastTestReviewHead", initial), head=head)
+            state["lastTestReviewHead"] = head
             if verdict["decision"] == "approve":
                 approved_tests = {"commit": head, "findings": verdict["findings"][:1600],
                                   "report": state["report"][:1600]}

@@ -557,7 +557,7 @@ class CoderGateTest(unittest.TestCase):
                 self.workspace.reset_mock()
                 self.workspace.verify.side_effect = [{"exitCode": 0, "log": "repaired fixture"}]
                 base, code = "original", "existing-implementation"
-                self.workspace.changes.side_effect = [[""], ["test.js"], ["test.js"]]
+                self.workspace.changes.side_effect = [[""], ["test.js"], ["test.js"], ["test.js"]]
                 self.workspace.git.side_effect = lambda *args: "test-fix" if args == ("rev-parse", "HEAD") else ""
                 resume = {"stage": "coder", "head": code, "testCommit": "approved-tests",
                           "report": "implementation handoff", "testAttempts": 1, "coderAttempts": 1,

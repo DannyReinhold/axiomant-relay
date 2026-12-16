@@ -16,6 +16,25 @@ def patch_call(call_id, text):
 
 
 class WriterRetryTest(unittest.TestCase):
+    def test_test_reviewer_last_call_can_only_submit_verdict(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            agent = Agent("fixture", Path(directory) / "trace.jsonl", plain=True, model_call_budget=2)
+            verdicts = []
+            tools = {
+                "read_diff": (tool("read_diff", "Read diff"), lambda: "test diff"),
+                "submit_verdict": (tool("submit_verdict", "Submit verdict", "decision"), lambda decision: verdicts.append(decision)),
+            }
+            def request(role, turn, body):
+                if turn == 1:
+                    return {"tool_calls": [{"id": "1", "function": {"name": "read_diff", "arguments": "{}"}}]}
+                self.assertEqual([item["function"]["name"] for item in body["tools"]], ["submit_verdict"])
+                self.assertEqual(body["tool_choice"]["function"]["name"], "submit_verdict")
+                return {"tool_calls": [{"id": "2", "function": {"name": "submit_verdict",
+                                                                "arguments": '{"decision":"approve"}'}}]}
+            with patch.object(agent, "request", side_effect=request):
+                agent.run("test-reviewer", {}, tools, stop_after="submit_verdict")
+            self.assertEqual(verdicts, ["approve"])
+
     def test_writer_retries_once_without_replaying_completed_tool_calls(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(
             os.environ, {"RELAY_MODEL_ENDPOINT": "http://127.0.0.1:1"}
