@@ -479,6 +479,19 @@ the Coder with a smoke check or an existing suite. `classic` and `repair` run
 test-first, with a reproducer for a repair. The first user-facing milestone
 should run through the normal entry point with the infrastructure it needs.
 
+The disposable Git clone uses LF checkout defaults even on Windows.
+Each gate command gets its own offline container. Follow-up checks inherit
+the primary npm command's prepared dependencies. A smoke probe must start
+its own service, wait with a deadline, check the response and clean up on
+both success and failure.
+
+A failed bootstrap check goes back to the bootstrap owner for up to two
+repairs with the failing command and log. Every repair reruns the full gate.
+Older paused bootstrap gate failures are rechecked once on resume. During
+recovery, an available worker receives technical work even if the Planner
+returns a plain operator handoff. Decisions and file permissions use the
+dedicated question and path approval tools. Retry limits still apply.
+
 When an approved npm test command needs a manifest on a new project,
 the harness prepares the test tooling first, using only approved setup
 paths. Product behavior still goes through the red and green gates.

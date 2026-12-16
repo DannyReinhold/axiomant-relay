@@ -117,3 +117,27 @@ class GitApplyTest(unittest.TestCase):
             self.assertFalse((nested / ".git").exists())
             with self.assertRaises(subprocess.CalledProcessError):
                 current_repository(path / ".git")
+
+class IsolatedCheckoutTest(unittest.TestCase):
+    def test_isolated_checkout_overrides_windows_defaults_across_resets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Workspace(Path(directory), None, [])
+            workspace.git("init")
+            workspace.git("config", "core.autocrlf", "true")
+            workspace.git("config", "core.eol", "crlf")
+            probe = workspace.path / "probe.sh"
+            probe.write_bytes(b"#!/bin/bash\nset -euo pipefail\n")
+            workspace.git("add", "probe.sh")
+            workspace.git("-c", "user.name=Test", "-c", "user.email=test@example.com",
+                          "commit", "-m", "Script")
+            clone = Path(directory) / "isolated"
+            workspace.git("clone", "--no-checkout", ".", str(clone))
+            workspace = Workspace(clone, None, [])
+            workspace.git("config", "core.autocrlf", "true")
+            workspace.git("config", "core.eol", "crlf")
+            probe = clone / "probe.sh"
+            workspace.checkout_isolated("HEAD")
+            self.assertEqual(probe.read_bytes(), b"#!/bin/bash\nset -euo pipefail\n")
+            probe.unlink()
+            workspace.git("reset", "--hard", "HEAD")
+            self.assertNotIn(b"\r", probe.read_bytes())

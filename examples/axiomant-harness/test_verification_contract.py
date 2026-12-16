@@ -307,3 +307,71 @@ class VerificationContractTest(unittest.TestCase):
                     implementation(agent, workspace, base, project, ticket)
                 self.assertEqual(roles, ["test-engineer", "planner-recovery"])
                 self.assertEqual(checks, [1])
+
+class BootstrapRecoveryTest(unittest.TestCase):
+    def test_saved_probe_is_rechecked_repaired_and_runs_with_dependencies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            probe = ["bash", "probe.sh"]
+            workspace = Workspace(Path(directory), "node:22", ["npm", "run", "build"],
+                                  {"smoke": probe, "quality": ["npm", "test"]})
+            workspace.git("init")
+            (workspace.path / "probe.sh").write_bytes(b"probe\n")
+            workspace.git("add", "probe.sh")
+            workspace.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Saved")
+            base = workspace.git("rev-parse", "HEAD").strip()
+            project = {"bootstrapOwner": "app", "owners": {"app": {"implementation": ["probe.sh"]}}}
+            ticket = {"id": "T", "owner": "app", "kind": "bootstrap"}
+            resume = {"stage": "planner-escalation", "head": base, "plannerRecoveryUsed": True,
+                      "escalation": {"source": "bootstrap-gate", "findings": "Failed",
+                                     "verificationGate": {"exitCode": 2, "log": "pipefail"}}}
+            agent = Mock()
+            calls = []
+
+            def verify(check):
+                calls.append(check.verification)
+                self.assertTrue(check.needs_npm)
+                if check.verification == probe and len(calls) == 2:
+                    return {"exitCode": 1, "log": "Connection refused"}
+                return {"exitCode": 0, "log": "ok"}
+
+            def run(role, context, tools, **kwargs):
+                self.assertEqual(role, "bootstrap")
+                self.assertEqual(context["feedback"]["command"], probe)
+                self.assertEqual(context["feedback"]["log"], "Connection refused")
+                tools["edit_text"][1]("probe.sh", "probe", "start-and-probe")
+                tools["submit_work"][1]("Fixed probe")
+
+            agent.run.side_effect = run
+            with patch.object(Workspace, "preflight", return_value={"status": "passed"}), \
+                    patch.object(Workspace, "verify", verify):
+                implementation(agent, workspace, base, project, ticket, resume=resume)
+            self.assertEqual(calls, [workspace.verification, probe] * 2 + [["npm", "test"]])
+            self.assertEqual(agent.run.call_count, 1)
+
+    def test_repairs_then_scoped_fallback_with_no_infinite_resume(self):
+        from harness import legacy_recovery_stage
+        project = {"bootstrapOwner": "app", "owners": {"app": {"implementation": ["src"]}}}
+        ticket = {"id": "T", "owner": "app", "kind": "bootstrap"}
+        workspace = Mock()
+        workspace.verification_settings.return_value = {"command": ["build"], "image": "fixture"}
+        workspace.preflight.return_value = {"status": "passed"}
+        workspace.verify.return_value = {"exitCode": 1, "log": "build failed"}
+        workspace.changes.return_value = ["src/file"]
+        workspace.git.return_value = "head"
+        saved = []
+        roles = []
+        agent = Mock()
+
+        def run(role, context, tools, **kwargs):
+            roles.append(role)
+            if role == "planner-recovery":
+                tools["submit_recovery"][1]("operator", "Please repair this technical failure")
+            else:
+                tools["submit_work"][1]("Attempted fix")
+
+        agent.run.side_effect = run
+        with self.assertRaises(PlannerEscalation):
+            implementation(agent, workspace, "base", project, ticket, save_checkpoint=saved.append)
+        self.assertEqual(roles, ["bootstrap"] * 3 + ["planner-recovery", "bootstrap", "planner-recovery"])
+        self.assertEqual(workspace.verify.call_count, 4)
+        self.assertIsNone(legacy_recovery_stage(saved[-1]))

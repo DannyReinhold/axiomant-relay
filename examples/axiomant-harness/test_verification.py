@@ -233,6 +233,8 @@ class CoderGateTest(unittest.TestCase):
                     self.assertNotEqual(code, 0)
                     decision = test_verdict
                 tools["submit_verdict"][1](decision=decision, findings="Ticket requirement checked")
+            if role == "planner-recovery" and "escalate" in (test_verdict, coder_verdict):
+                tools["ask_operator"][1]("Ticket requirement checked. Which scope?", ["Keep scope", "Revise scope"])
             if role in ("coder", "test-engineer"):
                 self.feedback.append(context["feedback"])
             return "finished"
@@ -408,7 +410,7 @@ class CoderGateTest(unittest.TestCase):
                     if role == "coder":
                         tools["submit_work"][1](summary=evidence)
                     elif role == "planner-recovery":
-                        tools["submit_recovery"][1](decision="operator", guidance="Clarify the requirement.")
+                        tools["ask_operator"][1]("need requirement decision", ["Keep the original contract"])
                     else:
                         self.assertEqual(role, "reviewer")
                         self.assertEqual(context["reviewCommit"], head)
@@ -468,7 +470,7 @@ class CoderGateTest(unittest.TestCase):
                 self.assertIn("saved from this unfinished attempt", context["resumeGuidance"])
                 tools["submit_work"][1](summary="Existing staged tests are ready.")
             elif role == "planner-recovery":
-                tools["submit_recovery"][1](decision="operator", guidance="Clarify the requirement.")
+                tools["ask_operator"][1]("need requirement decision", ["Keep the original contract"])
             else:
                 self.assertEqual(role, "test-reviewer")
                 self.assertEqual(context["reviewCommit"], "test-snapshot")
@@ -578,7 +580,7 @@ class CoderGateTest(unittest.TestCase):
                         self.assertIn("submit_test_objection", stop_after)
                         tools["submit_test_objection"][1](evidence="document lookup never returns the canvas stub")
                     elif role == "planner-recovery":
-                        tools["submit_recovery"][1](decision="operator", guidance="Clarify the fixture contract.")
+                        tools["ask_operator"][1]("Clarify the canvas stub contract", ["Keep the recorder"])
                     elif role == "test-engineer":
                         self.assertEqual(context["allowedPaths"], ["test.js"])
                         self.assertEqual(context["feedback"]["findings"], "reviewed fixture binding")
@@ -669,7 +671,7 @@ class CoderGateTest(unittest.TestCase):
                 self.assertEqual(context["approvedPaths"]["implementation"], ["src"])
                 self.assertEqual(context["availableRoles"], ["coder", "test-engineer"])
                 self.assertNotIn("apply_patch", tools)
-                tools["submit_recovery"][1](decision="operator", guidance="Approve .github/workflows/ci.yml?")
+                tools["request_write_path"][1](".github/workflows/ci.yml", "Approve .github/workflows/ci.yml?")
 
         self.agent.run.side_effect = run
         with self.assertRaisesRegex(PlannerEscalation, "Approve .github/workflows/ci.yml"):
@@ -678,7 +680,8 @@ class CoderGateTest(unittest.TestCase):
                            {"id": "TICKET-1", "owner": "game"}, resume=resume, save_checkpoint=saved.append)
         self.assertEqual(saved[0]["stage"], "planner-recovery")
         self.assertEqual(saved[-1]["head"], head)
-        self.assertEqual(saved[-1]["escalation"]["operatorQuestion"], "Approve .github/workflows/ci.yml?")
+        self.assertEqual(saved[-1]["stage"], "operator-decision")
+        self.assertEqual(saved[-1]["operatorDecision"]["writePath"], ".github/workflows/ci.yml")
 
     def test_persistently_red_coder_gate_escalates_after_two_repairs(self):
         saved = []
@@ -704,7 +707,7 @@ class CoderGateTest(unittest.TestCase):
                 with self.assertRaisesRegex(PlannerEscalation, "Ticket requirement checked"):
                     self.implementation(codes, save_checkpoint=saved.append, **verdicts)
                 self.assertEqual(self.roles[-2:], [role, "planner-recovery"])
-                self.assertEqual(saved[-1]["stage"], "planner-escalation")
+                self.assertEqual(saved[-1]["stage"], "operator-decision")
                 self.assertEqual(saved[-1]["escalation"]["source"], role)
 
     def test_resume_final_review_skips_test_coder_and_gate(self):

@@ -220,9 +220,16 @@ class Workspace:
         self.allow_npm_download = False
         self.project_npm_download = False
         self.project_files = []
+        self.needs_npm = bool(verification and npm_verifier(verification))
 
     def git(self, *args, data=None):
         return command(["git", "-C", str(self.path), *args], data=data)
+
+    def checkout_isolated(self, base):
+        # Override host defaults only in the disposable clone.
+        self.git("config", "--local", "core.autocrlf", "input")
+        self.git("config", "--local", "core.eol", "lf")
+        self.git("checkout", "--detach", base)
 
     def verification_settings(self):
         return {"image": self.image, "command": self.verification, "network": "disabled",
@@ -263,7 +270,7 @@ class Workspace:
 
     def provision_npm(self):
         manifest = self.path / "package.json"
-        if not manifest.is_file() or manifest.is_symlink() or not npm_verifier(self.verification):
+        if not manifest.is_file() or manifest.is_symlink() or not self.needs_npm:
             return None
         download = self.allow_npm_download or self.project_npm_download
         self.allow_npm_download = False
@@ -340,7 +347,7 @@ class Workspace:
         script = 'mkdir /tmp/project && cp -R /work/. /tmp/project/ && cd /tmp/project || exit 125; '
         if dependency_image:
             script += 'rm -rf ./node_modules && cp -R /relay-dependencies/node_modules ./ || exit 125; '
-        if npm_verifier(self.verification):
+        if self.needs_npm:
             script += 'export npm_config_offline=true; '
         try:
             return self.run_verifier_container(
@@ -1464,6 +1471,9 @@ def legacy_recovery_stage(workflow):
     if workflow["stage"] != "planner-escalation":
         return None
     escalation = workflow["escalation"]
+    if (escalation["source"] == "bootstrap-gate" and "bootstrapRepairs" not in workflow
+            and not workflow.get("operatorResponse") and escalation.get("verificationGate")):
+        return "bootstrap-gate"
     if escalation["source"] == "test-reviewer" and native_loader_failed(
         (escalation.get("verificationGate") or workflow.get("redGate") or {}).get("log", "")
     ):
@@ -1906,6 +1916,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                     continue
                 check_started = time.monotonic()
                 check = Workspace(workspace.path, workspace.image, arguments)
+                # Shell probes also need the primary npm toolchain in their fresh container.
+                check.needs_npm = check.needs_npm or workspace.needs_npm
                 check.allow_npm_download = workspace.allow_npm_download
                 check.project_npm_download = workspace.project_npm_download
                 try:
@@ -1930,7 +1942,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                         extra.update(changedTestSuites=files, omittedTestSuites=missing)
                     if not extra["testsExecuted"]:
                         extra["log"] += f"\nNo {category} test execution evidence."
-                extra = {**extra, "category": category, "exitCode": extra["exitCode"] or (0 if success else 1)}
+                extra = {**extra, "command": arguments, "category": category, "exitCode": extra["exitCode"] or (0 if success else 1)}
                 agent.event("verification", "build.completed",
                             {**extra, **run_info, "stage": stage, "commit": commit, "expected": "green",
                              "passed": success, "elapsedSeconds": round(time.monotonic() - check_started, 3)})
@@ -1980,6 +1992,10 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
     if resume:
         workspace.git("reset", "--hard", state["head"])
         recovery = legacy_recovery_stage(state)
+        if bootstrap and recovery == "bootstrap-gate":
+            # Recheck the old snapshot in the LF checkout before requesting edits.
+            state.update(stage=recovery, bootstrapRepairs=0, plannerRecoveryUsed=False)
+            state.pop("plannerRecoveryDecision", None)
         if recovery == "coder-progress-gate":
             state.update(stage=recovery, report="Saved Coder work after reaching the model call limit.")
         if recovery == "test-reviewer":
@@ -2152,6 +2168,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             recovery_context["checkpointChanges"] = {"base": comparison,
                                                      "paths": list(filter(None, workspace.changes(comparison)))}
         recovery_context["operatorPolicy"] = (
+            "Dispatch an available role for technical work. Only use operator in submit_recovery when no role "
+            "is available. For a genuine external prerequisite use ask_operator with evidence and the action needed. "
             "Resolve technical choices within existing permissions yourself. For a required extra file use "
             "request_write_path. For a business decision use ask_operator with a recommended option and consequences. "
             "Do not ask the operator to debug infrastructure or to repeat the same failed command. "
@@ -2163,7 +2181,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 "A proposed setup, operator answer or retry instruction does not prove that the verifier was fixed."
             )
         decision_tool = tool("submit_recovery", "Record a scoped retry or an operator blocker.", "decision", "guidance")
-        decision_tool["function"]["parameters"]["properties"]["decision"]["enum"] = [*destinations, "operator"]
+        decision_tool["function"]["parameters"]["properties"]["decision"]["enum"] = list(destinations) or ["operator"]
         tools["submit_recovery"] = (decision_tool, submit)
         choice = {}
 
@@ -2207,7 +2225,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 agent.run("planner-recovery", recovery_context, tools, stop_after=stop_after)
             except ModelError as error:
                 verdict.update(decision="operator", guidance=f"Planner could not decide: {error}")
-        if routine_repair and role in destinations and verdict.get("decision", "operator") == "operator" and not choice:
+        if role in destinations and verdict.get("decision", "operator") == "operator" and not choice:
             verdict.update(decision=role, guidance="Use the recorded findings to finish the smallest remaining repair "
                            "within the approved paths. Preserve accepted work and unchanged acceptance criteria.")
         if choice:
@@ -2272,7 +2290,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         elif stage == "bootstrap":
             try:
                 commit, _, _ = write("bootstrap", head, implementation_paths, (), state["feedback"],
-                                     allow_unchanged=bool(state.get("bootstrapWorkSaved")))
+                                     allow_unchanged=bool(state.get("bootstrapWorkSaved") or state.get("bootstrapRepairs")))
             except WriterProgressEscalation as error:
                 if any(workspace.changes(head)):
                     workspace.gate(initial, implementation_paths, ())
@@ -2291,7 +2309,18 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             if result is None:
                 continue
             if result["exitCode"] != 0:
-                escalate(stage, "Bootstrap verification failed.", result)
+                repairs = state.get("bootstrapRepairs", 0)
+                if repairs < 2:
+                    category = result.get("category", "primary")
+                    agent.terminal.status("Bootstrap", f"Repairing failed {category} check ({repairs + 1}/2)")
+                    advance("bootstrap", bootstrapRepairs=repairs + 1, feedback={
+                        **result, "source": "verificationGate", "command": result.get("command", verification["command"]),
+                        "guidance": "Repair the saved setup within scope. Preserve all checks. Each check starts "
+                                    "in a clean offline container. Start any required services, wait with a "
+                                    "deadline, probe the real endpoint and stop services on success or failure.",
+                    })
+                else:
+                    escalate(stage, "Bootstrap verification failed after two repairs.", result)
             else:
                 advance("complete")
         elif stage == "test-setup":
@@ -2881,7 +2910,7 @@ def run_project(args, repository, parser):
                 next_stage = checkpoint["stage"]
                 if legacy_recovery_stage(checkpoint):
                     next_stage = legacy_recovery_stage(checkpoint)
-                    if next_stage not in ("test-gate", "test-reviewer", "coder-progress-gate"):
+                    if next_stage not in ("bootstrap-gate", "test-gate", "test-reviewer", "coder-progress-gate"):
                         next_stage = "planner-recovery"
                 detail.update(nextStage=next_stage, checkpoint=checkpoint["head"])
                 if status == "draft":
@@ -2926,7 +2955,7 @@ def run_project(args, repository, parser):
         path = Path(directory) / "workspace"
         command(["git", "clone", "--no-checkout", "--no-hardlinks", "--", str(repository), str(path)])
         workspace = Workspace(path, args.image, verification)
-        workspace.git("checkout", "--detach", base)
+        workspace.checkout_isolated(base)
 
         def verification_prerequisites(proposal, predecessor_plans=()):
             commands = [proposal["verificationCommand"], *proposal.get("verificationChecks", {}).values()]
