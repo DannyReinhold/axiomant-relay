@@ -725,6 +725,7 @@ class Agent:
         extension_granted = False
         compact_recovery = False
         used_compact_recovery = False
+        recovery_rejections = 0
         while True:
             if turn == budget_end:
                 if not on_call_limit or extension_granted:
@@ -883,6 +884,10 @@ class Agent:
                 self.event(role, "tool.result", {"name": name, "toolCallId": tool_id, "result": output,
                                                  "elapsedSeconds": duration, "failed": failed})
                 self.terminal.tool_finished(label, display_name, output, duration, failed)
+                if role == "planner-recovery" and failed and name in (stop_after or ()):
+                    recovery_rejections += 1
+                    if recovery_rejections >= 3:
+                        raise ModelError(f"Recovery stopped after three rejected decision calls. Last error: {output['error']}")
                 if on_call_limit:
                     result = dump(output)
                     excerpt = result if len(result) <= 480 else result[:260] + " ... " + result[-200:]
@@ -928,14 +933,36 @@ def read_tools(workspace, base):
     }
 
 
-def operator_choice(question, options_json):
-    options = json.loads(options_json)
+def operator_choice(question, options):
+    if isinstance(options, str):
+        try:
+            options = json.loads(options)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"Invalid options JSON at column {error.colno}. Pass an array of strings.") from None
     if not isinstance(question, str) or not question.strip() or len(question) > 1600:
-        raise ValueError("Provide a question of at most 1600 characters")
-    if (not isinstance(options, list) or not 1 <= len(options) <= 6 or
-            any(not isinstance(option, str) or not option.strip() or len(option) > 400 for option in options)):
-        raise ValueError("Provide one to six options with their consequences as a JSON array of strings")
+        raise ValueError("Provide a nonempty question of at most 1600 characters.")
+    if not isinstance(options, list) or not 1 <= len(options) <= 6:
+        raise ValueError('Pass options as an array of one to six strings, for example ["Retry once", "Pause"].')
+    for number, option in enumerate(options, 1):
+        if not isinstance(option, str) or not option.strip():
+            raise ValueError(f"Option {number} must be a nonempty string, including its consequence.")
+        if len(option) > 400:
+            raise ValueError(f"Option {number} has {len(option)} characters. Shorten it to at most 400.")
     return {"question": question.strip(), "options": [option.strip() for option in options]}
+
+
+def operator_question_tool(callback):
+    def ask(question, options=None, options_json=None):
+        callback(operator_choice(question, options if options is not None else options_json))
+        return "Operator decision requested"
+
+    definition = tool("ask_operator", "Pause for a decision with numbered options and free text.",
+                      "question", "options")
+    definition["function"]["parameters"]["properties"]["options"] = {
+        "type": "array", "minItems": 1, "maxItems": 6,
+        "items": {"type": "string", "minLength": 1, "maxLength": 400},
+    }
+    return definition, ask
 
 
 def choice_response(choice, text):
@@ -996,12 +1023,7 @@ def plan(agent, workspace, base, project, history, drafts, memory=None, *, escal
         )
 
     if ask_operator is not None:
-        def ask(question, options_json):
-            ask_operator(operator_choice(question, options_json))
-            return "Operator decision requested"
-
-        tools["ask_operator"] = (tool("ask_operator", "Show an operator decision with numbered options and free text",
-                                      "question", "options_json"), ask)
+        tools["ask_operator"] = operator_question_tool(ask_operator)
 
     def run_planner(role_context):
         options = {"stop_after": "ask_operator"} if ask_operator is not None else {}
@@ -1188,6 +1210,9 @@ def legacy_recovery_stage(workflow):
             and not workflow.get("operatorRecoveryReopened") and workflow.get("recoveryStage")
             and (workflow.get("plannerRecoveryDecision") or {}).get("decision") == "operator"):
         return workflow["recoveryStage"]
+    if (escalation["source"] == "progress-reviewer" and not workflow.get("recoveryToolsRetried")
+            and (workflow.get("plannerRecoveryDecision") or {}).get("guidance", "").startswith("Planner could not decide:")):
+        return "coder"
     if workflow.get("plannerRecoveryUsed"):
         return None
     if escalation["findings"].startswith("Test repair budget exhausted."):
@@ -1321,7 +1346,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                      "decision", "findings"), submit,
             )
             review_context = {"ticket": ticket, "allowedPaths": allowed, "changedPaths": workspace.changes(base),
-                              "recentCalls": recent_calls, "feedback": role_context["feedback"],
+                              "attemptBase": base, "recentCalls": recent_calls, "feedback": role_context["feedback"],
                               "additionalCalls": extra_calls}
             agent.terminal.status("Progress review", "Checking whether the Coder is still making progress.")
             try:
@@ -1610,7 +1635,9 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 raise ValueError(f"The operator already selected an option. Dispatch an available role "
                                  f"({', '.join(destinations)}), or use ask_operator for a new decision.")
             if decision not in {*destinations, "operator"}:
-                raise ValueError(f"Choose one of {sorted(destinations)} or operator")
+                valid = ", ".join([*sorted(destinations), "operator"])
+                raise ValueError(f"Invalid decision {decision!r}. Allowed decisions: {valid}. "
+                                 "Use ask_operator if a new operator choice is needed.")
             if not isinstance(guidance, str) or not guidance.strip() or len(guidance) > 1600:
                 raise ValueError("Provide scoped instructions or a specific operator question within 1600 characters")
             verdict.update(decision=decision, guidance=guidance.strip())
@@ -1626,6 +1653,10 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                             "operatorResponse": state.get("operatorResponse"),
                             "codeFindings": escalation.get("codeFindings"),
                             "verificationGate": gate_context(evidence, tools) if isinstance(evidence, dict) else evidence}
+        if escalation["source"] == "progress-reviewer":
+            comparison = state.get("testCommit") or initial
+            recovery_context["checkpointChanges"] = {"base": comparison,
+                                                     "paths": list(filter(None, workspace.changes(comparison)))}
         recovery_context["operatorPolicy"] = (
             "Resolve technical choices within existing permissions yourself. For a required extra file use "
             "request_write_path. For a business decision use ask_operator with a recommended option and consequences. "
@@ -1637,18 +1668,13 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 "The saved verification attempt failed before tests ran. Explain with the recorded evidence only. "
                 "A proposed setup, operator answer or retry instruction does not prove that the verifier was fixed."
             )
-        tools["submit_recovery"] = (
-            tool("submit_recovery", "Authorize one scoped retry for an available role, or ask the operator.",
-                 "decision", "guidance"), submit,
-        )
+        decision_tool = tool("submit_recovery", "Record a scoped retry or an operator blocker.", "decision", "guidance")
+        decision_tool["function"]["parameters"]["properties"]["decision"]["enum"] = [*destinations, "operator"]
+        tools["submit_recovery"] = (decision_tool, submit)
         choice = {}
 
-        def ask(question, options_json):
-            choice.update(operator_choice(question, options_json))
-            return "Operator decision requested"
+        tools["ask_operator"] = operator_question_tool(choice.update)
 
-        tools["ask_operator"] = (tool("ask_operator", "Pause for a decision with numbered options and free text",
-                                      "question", "options_json"), ask)
         def request_path(path, reason):
             path = validate_additional_write_path(path, ticket["owner"], project["owners"],
                                                   state.get("approvedImplementationFiles", []))
@@ -1675,10 +1701,21 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 request_npm_download,
             )
             stop_after += ("request_npm_download",)
-        try:
-            agent.run("planner-recovery", recovery_context, tools, stop_after=stop_after)
-        except ModelError as error:
-            verdict.update(decision="operator", guidance=f"Planner could not decide: {error}")
+        if response.get("action") == "retry_saved_coder" and response.get("selectedOption") == 1 and "coder" in destinations:
+            submit("coder", "Inspect the saved implementation and run verification if needed. "
+                  "Use the actual gate failures to guide a focused repair within the approved paths.")
+        else:
+            try:
+                agent.run("planner-recovery", recovery_context, tools, stop_after=stop_after)
+            except ModelError as error:
+                if stage == "coder" and not environment_blocked and not operator_selected:
+                    pause_for_choice({
+                        "question": f"The saved Coder checkpoint is ready for recovery. {error} "
+                                    "Authorize another Coder attempt with the existing write scope and verification?",
+                        "options": ["Retry the Coder once from the saved checkpoint", "Keep the ticket paused"],
+                        "action": "retry_saved_coder",
+                    })
+                verdict.update(decision="operator", guidance=f"Planner could not decide: {error}")
         if choice:
             pause_for_choice(choice)
         if can_prepare_npm:
@@ -1712,7 +1749,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             legacy_stage = legacy_recovery_stage(state)
             if not legacy_stage:
                 raise PlannerEscalation(state["escalation"]["findings"])
-            advance("planner-recovery", recoveryStage=legacy_stage,
+            advance("planner-recovery", recoveryStage=legacy_stage, recoveryToolsRetried=True,
                     operatorRecoveryReopened=(state.get("operatorResponse") or {}).get("selectedOption") is not None)
         elif stage == "planner-recovery":
             recover()
@@ -2876,11 +2913,17 @@ def run_project(args, repository, parser):
                 if choice_key:
                     ticket = drafts[choice_key]
                     progress = workflow_checkpoints[choice_key]["workflow"]
-                    if choice.get("action") == "prepare_npm_dependencies" and response.get("selectedOption") == 2:
-                        progress.update(stage="verification-blocked", operatorResponse=None)
-                        save_state()
-                        agent.terminal.status("Verification paused", "No network access was granted.", style="yellow")
-                        continue
+                    if response.get("selectedOption") == 2:
+                        if choice.get("action") == "prepare_npm_dependencies":
+                            progress.update(stage="verification-blocked", operatorResponse=None)
+                            save_state()
+                            agent.terminal.status("Verification paused", "No network access was granted.", style="yellow")
+                            continue
+                        if choice.get("action") == "retry_saved_coder":
+                            progress.update(stage="planner-escalation", operatorResponse=None, plannerRecoveryUsed=True)
+                            save_state()
+                            agent.terminal.status("Ticket paused", "The saved checkpoint was kept.", style="yellow")
+                            continue
                     download = approved_action == "prepare_npm_dependencies" and (
                         progress["escalation"]["source"] == "verification-environment"
                     )
