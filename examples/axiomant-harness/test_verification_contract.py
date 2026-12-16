@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import Mock
 
 from execution_plan import validated_execution_plan
-from harness import PlannerEscalation, Workspace, WriterProgressEscalation, implementation, propose_execution
+from harness import PlannerEscalation, Workspace, WriterProgressEscalation, VerificationEnvironmentError, implementation, propose_execution
 from verification_contract import acceptance_evidence, browser_evidence, uncovered_node_tests
 
 
@@ -59,6 +59,61 @@ class VerificationContractTest(unittest.TestCase):
         self.assertEqual(browser_evidence("Running 2 tests using 1 worker\n  2 passed (1.0s)"), 2)
         self.assertEqual(browser_evidence("Running 1 test using 1 worker\n  1 skipped"), 0)
         self.assertEqual(browser_evidence("# tests 24\n# pass 24"), 0)
+
+    def test_bootstrap_verify_cache_miss_saves_edits_and_retries_before_writer_resumes(self):
+        class Fixture(Workspace):
+            def preflight(self):
+                return {"status": "passed"}
+
+            def verify(self):
+                calls.append("verify")
+                self.assert_manifest()
+                if not self.allow_npm_download:
+                    raise VerificationEnvironmentError("npm error code ENOTCACHED: @types/react")
+                return {"exitCode": 0, "log": "# tests 1\n# pass 1"}
+
+            def assert_manifest(self):
+                if not (self.path / "package.json").is_file():
+                    raise AssertionError("Package manifest disappeared")
+
+        calls = []
+        checkpoints = []
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Fixture(Path(directory), "node:22", ["npm", "test"])
+            workspace.git("init")
+            workspace.git("-c", "user.name=Test", "-c", "user.email=test@example.com",
+                          "commit", "--allow-empty", "-m", "Start")
+            base = workspace.git("rev-parse", "HEAD").strip()
+            project = {"bootstrapOwner": "app", "owners": {"app": {"implementation": ["package.json"], "tests": []}}}
+            ticket = {"id": "T", "owner": "app", "kind": "bootstrap"}
+
+            def run(role, context, tools, **options):
+                calls.append(role)
+                if "resumedVerification" in context:
+                    self.assertEqual(context["resumedVerification"]["exitCode"], 0)
+                    tools["submit_work"][1](summary="Saved work verified")
+                else:
+                    tools["edit_text"][1](path="package.json", old_text="",
+                                          new_text='{"devDependencies":{"@types/react":"^19.0.0"}}')
+                    result = tools["verify"][1]()
+                    self.assertTrue(result["verificationBlocked"])
+                    self.assertIn("ENOTCACHED", result["environmentError"])
+            agent = Mock()
+            agent.run.side_effect = run
+            with self.assertRaisesRegex(PlannerEscalation, "ENOTCACHED"):
+                implementation(agent, workspace, base, project, ticket, save_checkpoint=checkpoints.append)
+            saved = checkpoints[-1]
+            self.assertEqual(saved["stage"], "operator-decision")
+            self.assertEqual(saved["recoveryStage"], "writer-verification")
+            self.assertNotEqual(saved["head"], base)
+            workspace.git("reset", "--hard", base)
+            workspace.allow_npm_download = True
+            approved = {**saved, "stage": "verification-blocked"}
+            final = implementation(agent, workspace, base, project, ticket, resume=approved,
+                                   save_checkpoint=checkpoints.append)
+            self.assertEqual(final, saved["head"])
+            self.assertEqual(checkpoints[-1]["stage"], "complete")
+            self.assertEqual(calls, ["bootstrap", "verify", "verify", "bootstrap", "verify"])
 
     def test_execution_evidence_uses_actual_test_counts(self):
         self.assertEqual(acceptance_evidence("Error: missing index.html"), 0)

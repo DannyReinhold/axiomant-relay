@@ -518,3 +518,10 @@ runner dependencies. The final gate needs an executed browser test summary.
 For a first web feature, include a real HTTP startup and interaction check.
 Approved browser checks follow the dependency chain as regression checks.
 Already saved tickets without a mapping can still use their original plans.
+
+
+Execution approval also shows the expected toolchain, where an npm manifest
+comes from, and the project's download policy. Cache resolution happens
+when the manifest is available. If a writer's verification hits a missing
+dependency, the harness checkpoints staged work. After a download approval,
+it retries the same command against that checkpoint before the writer resumes.
