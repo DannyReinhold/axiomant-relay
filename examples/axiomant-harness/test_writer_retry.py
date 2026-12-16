@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from harness import Agent, CoderProgressEscalation, ModelOutputLimit, WritePathDenied, tool
+from harness import Agent, CoderProgressEscalation, ModelError, ModelOutputLimit, WritePathDenied, operator_question_tool, tool
 
 
 def patch_call(call_id, text):
@@ -67,6 +67,22 @@ class WriterRetryTest(unittest.TestCase):
             agent.request = request
             tools = {"apply_patch": (tool("apply_patch", "Write a patch", "patch"), denied)}
             self.assertEqual(agent.run("test-engineer", {"allowedPaths": ["tests"]}, tools), "done")
+
+    def test_recovery_stops_after_three_rejected_decisions(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            agent = Agent("fixture", Path(directory) / "trace.jsonl", plain=True)
+            answers = []
+            ask = operator_question_tool(answers.append)
+            self.assertEqual(ask[0]["function"]["parameters"]["properties"]["options"]["type"], "array")
+            ask[1](question="Next step?", options=["Retry once", "Pause"])
+            self.assertEqual(answers[0]["options"], ["Retry once", "Pause"])
+            with patch.object(agent, "request", return_value={"tool_calls": [{"id": "choice", "function": {
+                "name": "ask_operator", "arguments": json.dumps({"question": "Next step?", "options": ["a" * 401]}),
+            }}]}) as request:
+                with self.assertRaisesRegex(ModelError, "three rejected decision calls.*Option 1 has 401"):
+                    agent.run("planner-recovery", {}, {"ask_operator": ask}, stop_after=("ask_operator",))
+            self.assertEqual(request.call_count, 3)
+            self.assertEqual(len(answers), 1)
 
     def test_second_length_stop_is_reported(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(
