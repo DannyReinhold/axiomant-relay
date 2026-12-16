@@ -538,3 +538,15 @@ and allow project-wide npm dependency downloads. Yes is the default.
 Set `/permissions npm-download ask` to approve individual cache misses. Dependency
 preparation stays isolated from the source checkout, and tests run offline.
 Changing only npm scripts does not invalidate the prepared dependency image.
+
+
+Plan an environment readiness check before feature work whenever a project
+needs new runtimes, dependencies or services. For shared setup, use a dedicated
+bootstrap ticket and make the feature tickets depend on it. Its primary
+verification checks readiness. For inline setup, declare `setupPaths` inside
+the approved implementation scope and `verificationChecks.setup` as an
+argument array. The setup command runs offline before acceptance tests.
+For browser work the server readiness check must work before feature pages
+exist. Put assertions about those pages in the browser tests. In a mixed
+browser and Node suite, give Node regression an explicit file or directory
+selection so each gate owns its assigned suites.

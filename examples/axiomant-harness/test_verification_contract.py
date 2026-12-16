@@ -11,6 +11,16 @@ from verification_contract import acceptance_evidence, browser_evidence, uncover
 
 
 class VerificationContractTest(unittest.TestCase):
+    def test_setup_writes_are_approved_and_require_readiness_check(self):
+        plan = {"implementation": ["src", "tools"], "tests": ["tests"], "image": "node:22",
+                "verificationCommand": ["node", "--test", "tests"], "setupPaths": ["tools/ready.js"]}
+        with self.assertRaisesRegex(ValueError, "require a classic ticket and a setup check"):
+            validated_execution_plan(plan, {})
+        plan["verificationChecks"] = {"setup": ["node", "tools/ready.js"]}
+        self.assertEqual(validated_execution_plan(plan, {}), plan)
+        with self.assertRaisesRegex(ValueError, "approved implementation write access"):
+            validated_execution_plan({**plan, "setupPaths": ["tests/ready.js"]}, {})
+
     def test_scaffold_smoke_cannot_be_approved_as_acceptance(self):
         plan = {"implementation": ["index.html"], "tests": ["tests"], "image": "node:22",
                 "verificationCommand": ["node", "-e", "require('fs').statSync('index.html')"]}
@@ -148,7 +158,8 @@ class VerificationContractTest(unittest.TestCase):
         self_outer = self
         with tempfile.TemporaryDirectory() as directory:
             workspace = Fixture(Path(directory), "mcr.microsoft.com/playwright:v1.48.2-noble",
-                                ["npx", "--no-install", "playwright", "test", "--config", "tests/playwright.config.js"])
+                                ["npx", "--no-install", "playwright", "test", "--config", "tests/playwright.config.js"],
+                                {"setup": ["npm", "run", "check:setup"], "regression": ["node", "--test", "tests/rules.test.js"]})
             workspace.git("init")
             workspace.git("-c", "user.name=Test", "-c", "user.email=test@example.com",
                           "commit", "--allow-empty", "-m", "Start")
@@ -166,6 +177,7 @@ class VerificationContractTest(unittest.TestCase):
                     self.assertIn("tests/playwright.config.js", context["requiredTestConfiguration"])
                     tools["append_test"][1](path="tests/playwright.config.js", text="export default {};")
                     tools["append_test"][1](path="tests/smoke.spec.js", text="// fixture browser test")
+                    tools["append_test"][1](path="tests/rules.test.js", text="// fixture unit test")
                 elif role == "coder":
                     tools["edit_text"][1](path="index.html", old_text="", new_text="<main>Chess</main>")
                 else:
@@ -175,8 +187,19 @@ class VerificationContractTest(unittest.TestCase):
 
             agent = Mock()
             agent.run.side_effect = run
-            implementation(agent, workspace, base, project, {"id": "T", "owner": "app"})
-        self.assertEqual(calls, ["bootstrap", "install", "test-engineer", "test-reviewer", "coder", "reviewer"])
+            def supplemental(check):
+                if check.verification == ["npm", "run", "check:setup"]:
+                    self.assertFalse((check.path / "index.html").exists())
+                    calls.append("setup check")
+                    return {"exitCode": 0, "log": "server ready"}
+                self.assertEqual(check.verification, ["node", "--test", "tests/rules.test.js"])
+                calls.append("regression check")
+                return {"exitCode": 0, "log": "# tests 1\n# pass 1"}
+
+            with patch.object(Workspace, "verify", autospec=True, side_effect=supplemental):
+                implementation(agent, workspace, base, project, {"id": "T", "owner": "app"})
+        self.assertEqual(calls, ["bootstrap", "install", "setup check", "test-engineer", "test-reviewer",
+                                 "coder", "regression check", "reviewer"])
 
     def test_execution_evidence_uses_actual_test_counts(self):
         self.assertEqual(acceptance_evidence("Error: missing index.html"), 0)
@@ -280,7 +303,7 @@ class VerificationContractTest(unittest.TestCase):
                 self.assertEqual(roles, [*expected, "test-engineer", "test-reviewer", "coder", "reviewer"])
                 self.assertEqual(checks, [1, 0])
             else:
-                with self.assertRaisesRegex(PlannerEscalation, "did not select changed test suites"):
+                with self.assertRaisesRegex(PlannerEscalation, "no evidence that tests ran"):
                     implementation(agent, workspace, base, project, ticket)
                 self.assertEqual(roles, ["test-engineer", "planner-recovery"])
                 self.assertEqual(checks, [1])

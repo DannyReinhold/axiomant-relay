@@ -25,7 +25,8 @@ from context_budget import ContextBudget, compact_history, dump, redact_images
 from execution_plan import browser_command, criterion_checks, playwright_config, validate_bootstrap_criteria, IMAGE_REFERENCE, confirm_execution, execution_project, validate_write_path, validated_execution_plan
 from terminal import Terminal, clean
 from patch_format import normalize_patch
-from verification_contract import browser_evidence, acceptance_evidence, acceptance_runner, uncovered_test_suites
+from verification_contract import (browser_evidence, acceptance_evidence, acceptance_runner,
+                                   uncovered_node_tests, uncovered_test_suites)
 
 
 PROMPTS = json.loads(Path(__file__).with_name("workflows.json").read_text(encoding="utf-8"))
@@ -210,11 +211,12 @@ class WritePathDenied(ValueError):
 
 
 class Workspace:
-    def __init__(self, path, image, verification, checks=None):
+    def __init__(self, path, image, verification, checks=None, setup_paths=None):
         self.path = path
         self.image = image
         self.verification = verification
         self.checks = checks or {}
+        self.setup_paths = setup_paths or []
         self.allow_npm_download = False
         self.project_npm_download = False
         self.project_files = []
@@ -224,7 +226,8 @@ class Workspace:
 
     def verification_settings(self):
         return {"image": self.image, "command": self.verification, "network": "disabled",
-                **({"checks": self.checks} if self.checks else {})}
+                **({"checks": self.checks} if self.checks else {}),
+                **({"setupPaths": self.setup_paths} if self.setup_paths else {})}
 
     def preflight(self):
         if (acceptance_runner(self.verification) == "playwright" or "browser" in self.checks):
@@ -1342,6 +1345,14 @@ def propose_execution(agent, workspace, base, ticket, image, earlier, unavailabl
                     raise ValueError("Preserve the inherited browser regression command.")
                 proposed["verificationChecks"] = {**checks, "browser": inherited_browser}
         validated = validated_execution_plan(proposed, ticket, image, workflow=workflow)
+        if (isinstance(workspace, Workspace) and acceptance_runner(validated["verificationCommand"]) == "playwright"
+                and matches("package.json", validated["implementation"])
+                and not workspace.git("ls-tree", "--name-only", base, "--", "package.json").strip()
+                and not any(matches("package.json", item["execution"]["implementation"])
+                            for item in predecessor_plans or [])
+                and "setup" not in validated.get("verificationChecks", {})):
+            raise ValueError("An inline Playwright bootstrap needs a setup check that proves the local test server "
+                             "can start before application files exist. Add verificationChecks.setup.")
         config = playwright_config(browser_command(validated) or validated["verificationCommand"])
         if config and isinstance(workspace, Workspace):
             planned_paths = [*validated["implementation"], *validated["tests"]]
@@ -1838,19 +1849,31 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         gate_seconds = round(time.monotonic() - gate_started, 3)
         category = ("smoke" if (stage == "bootstrap" or direct) and not acceptance_runner(verification["command"])
                     else "acceptance")
+        delegated = {}
         if category == "acceptance" and isinstance(workspace, Workspace):
             count_tests = browser_evidence if acceptance_runner(verification["command"]) == "playwright" else acceptance_evidence
             executed = count_tests(result.get("log", ""))
             known_files = [path for path in workspace.changes(initial) if matches(path, owner.get("tests", ()))
                            and re.search(r"(?:[._-](?:test|spec)\.[cm]?[jt]sx?|(?:^|/)test_[^/]+\.py|_test\.py|Tests?\.java)$", path)]
+            regression = workspace.checks.get("regression")
+            if (regression and acceptance_runner(regression) == "node" and regression[2:]
+                    and acceptance_runner(verification["command"]) != "node"):
+                unselected = uncovered_node_tests(regression, known_files)
+                delegated["regression"] = [path for path in known_files if path not in unselected]
+                known_files = unselected
             omitted = uncovered_test_suites(verification["command"], known_files, result.get("log", ""))
             result = {**result, "testsExecuted": executed, "changedTestSuites": known_files,
                       "omittedTestSuites": omitted}
             if known_files:
                 result["changedSuiteCoverage"] = (len(known_files) - len(omitted)) / len(known_files) if executed else 0
             if not executed or omitted:
-                reason = ("The acceptance command did not select changed test suites: " + ", ".join(omitted)
-                          if omitted else "The acceptance command produced no evidence that tests ran.")
+                if not executed and "config.webServer" in result.get("log", ""):
+                    reason = ("The Playwright server never became ready. Check readiness independently "
+                              "of product files that the Coder has yet to create.")
+                elif not executed:
+                    reason = "The acceptance command produced no evidence that tests ran."
+                else:
+                    reason = "The acceptance command did not select changed test suites: " + ", ".join(omitted)
                 result["missingAcceptanceEvidence"] = True
                 agent.event("verification", "build.blocked", {**run_info, "stage": stage, "commit": commit,
                             "category": category, "elapsedSeconds": gate_seconds, "error": reason, **result})
@@ -1879,6 +1902,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         agent.terminal.result("Verification gate", message, details, accent="green" if passed else "red")
         if passed and not expect_red and isinstance(workspace, Workspace):
             for category, arguments in workspace.checks.items():
+                if category == "setup" and not bootstrap and not direct:
+                    continue
                 check_started = time.monotonic()
                 check = Workspace(workspace.path, workspace.image, arguments)
                 check.allow_npm_download = workspace.allow_npm_download
@@ -1896,6 +1921,13 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                     count_tests = browser_evidence if category == "browser" else acceptance_evidence
                     extra["testsExecuted"] = count_tests(extra["log"])
                     success = success and extra["testsExecuted"] > 0
+                    files = delegated.get(category, [])
+                    missing = uncovered_test_suites(arguments, files, extra["log"])
+                    if missing:
+                        success = False
+                        extra["log"] += "\nMissing assigned test suites: " + ", ".join(missing)
+                    if files:
+                        extra.update(changedTestSuites=files, omittedTestSuites=missing)
                     if not extra["testsExecuted"]:
                         extra["log"] += f"\nNo {category} test execution evidence."
                 extra = {**extra, "category": category, "exitCode": extra["exitCode"] or (0 if success else 1)}
@@ -1939,6 +1971,11 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         stage = state["stage"]
         if not tracked_manifest and stage in ("test-engineer", "test-gate", "test-reviewer"):
             state.update(stage="test-setup", stageAfterTestSetup=stage)
+
+    if not resume and isinstance(workspace, Workspace) and not bootstrap and not direct and "setup" in workspace.checks:
+        if state["stage"] != "test-setup":
+            state.update(stage="test-setup" if workspace.setup_paths else "test-setup-check",
+                         stageAfterTestSetup="test-engineer")
 
     if resume:
         workspace.git("reset", "--hard", state["head"])
@@ -2258,11 +2295,14 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             else:
                 advance("complete")
         elif stage == "test-setup":
+            state["setupPerformed"] = True
             config = playwright_config(verification["command"])
+            declared_paths = getattr(workspace, "setup_paths", [])
             setup_paths = [ExactWritePath(path) for path in dict.fromkeys(filter(None, (
                 "package.json", "package-lock.json", "tsconfig.json", "tsconfig.node.json",
                 "vite.config.ts", "vite.config.js", "vitest.config.ts", "vitest.config.js",
                 "playwright.config.ts", "playwright.config.js", "playwright.config.mjs", config,
+                *declared_paths,
             ))) if matches(path, implementation_paths) and not matches(path, all_tests)]
             playwright = acceptance_runner(verification["command"]) == "playwright"
             guidance = {
@@ -2270,6 +2310,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                         "Create only runner configuration and the dependency manifest within allowedPaths. "
                         "Use the approved technology. Leave acceptance tests and product behavior to later roles. "
                         "Do not run the product build now. A missing product module is intentional in the red phase. "
+                        "A server readiness check must succeed even when application entry points do not exist. "
+                        "Wait on a readiness endpoint independent of the product; assert the product URL in the tests. "
                         + ("Use an @playwright/test version matching the approved browser image. "
                            "The harness provisions dependencies after this handoff. "
                            "Never generate test-owned files through package scripts." if playwright else "")
@@ -2290,11 +2332,13 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 escalate("bootstrap-progress", str(error), retry_stage="test-setup")
                 continue
             try:
-                manifest = json.loads(workspace.git("show", f"{commit}:package.json"))
+                runner = acceptance_runner(verification["command"])
+                manifest = (json.loads(workspace.git("show", f"{commit}:package.json"))
+                            if runner in ("npm", "playwright") else {})
                 if playwright:
                     if not any("@playwright/test" in manifest.get(group, {}) for group in ("dependencies", "devDependencies")):
                         raise ValueError("Missing @playwright/test in package.json")
-                elif not isinstance(manifest.get("scripts", {}).get("test"), str):
+                elif runner == "npm" and not isinstance(manifest.get("scripts", {}).get("test"), str):
                     raise ValueError("Missing package.json scripts.test")
             except (subprocess.CalledProcessError, ValueError, AttributeError) as error:
                 state["head"] = commit
@@ -2302,8 +2346,8 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                 escalate("bootstrap-progress", f"The test setup is incomplete. {error}",
                          retry_stage="test-setup")
                 continue
-            if playwright:
-                advance("test-setup-dependencies", head=commit)
+            if playwright or "setup" in getattr(workspace, "checks", {}):
+                advance("test-setup-dependencies" if playwright else "test-setup-check", head=commit)
                 continue
             next_stage = state.pop("stageAfterTestSetup", "test-engineer")
             if next_stage == "test-reviewer":
@@ -2317,6 +2361,36 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             except VerificationEnvironmentError as error:
                 escalate("verification-environment", str(error),
                          {"environmentError": str(error), "command": verification["command"]}, retry_stage=stage)
+                continue
+            if "setup" in workspace.checks:
+                advance("test-setup-check")
+                continue
+            next_stage = state.pop("stageAfterTestSetup", "test-engineer")
+            advance("test-gate" if next_stage == "test-reviewer" else next_stage)
+        elif stage == "test-setup-check":
+            arguments = workspace.checks["setup"]
+            setup_started = time.monotonic()
+            checker = Workspace(workspace.path, workspace.image, arguments)
+            checker.project_npm_download = workspace.project_npm_download
+            checker.allow_npm_download = workspace.allow_npm_download
+            try:
+                result = checker.verify()
+            except VerificationEnvironmentError as error:
+                escalate("verification-environment", str(error), {"command": arguments}, retry_stage=stage)
+                continue
+            passed = result["exitCode"] == 0
+            agent.event("verification", "build.completed",
+                        {**run_info, **result, "category": "setup", "stage": stage, "commit": head,
+                         "passed": passed, "elapsedSeconds": round(time.monotonic() - setup_started, 3)})
+            agent.terminal.result("Setup verification", "Passed" if passed else "Failed",
+                                  result.get("log", "")[-1600:], accent="green" if passed else "red")
+            if not passed:
+                findings = "The environment readiness check failed before application tests could begin."
+                if state.get("setupRepairs", 0) < 1 and state.get("setupPerformed"):
+                    advance("test-setup", feedback={"source": "setupGate", "findings": findings, **result},
+                            testSetupHead=head, setupRepairs=1)
+                else:
+                    escalate("verification-environment", findings, {**result, "command": arguments}, retry_stage=stage)
                 continue
             next_stage = state.pop("stageAfterTestSetup", "test-engineer")
             advance("test-gate" if next_stage == "test-reviewer" else next_stage)
@@ -2942,12 +3016,13 @@ def run_project(args, repository, parser):
                 return validated_execution_plan(
                     {**identity["project"]["owners"][ticket["owner"]], "image": approved_verifier["image"],
                      "verificationCommand": approved_verifier["command"],
-                     "verificationChecks": approved_verifier.get("checks", {})}, ticket, workflow=args.workflow,
+                     "verificationChecks": approved_verifier.get("checks", {}),
+                     "setupPaths": approved_verifier.get("setupPaths", [])}, ticket, workflow=args.workflow,
                 )
             missing_evidence = environment_pause and (
                 environment_pause["escalation"].get("verificationGate") or {}).get("missingAcceptanceEvidence")
             if environment_pause and not missing_evidence and not incompatible_verifier and (reuse_approved or args.image
-                or environment_pause.get("recoveryStage") in ("writer-verification", "test-setup-dependencies")
+                or environment_pause.get("recoveryStage") in ("writer-verification", "test-setup-dependencies", "test-setup-check")
                 or native_loader_failed(
                 environment_pause["escalation"]["findings"]
             ) or (
@@ -2957,7 +3032,8 @@ def run_project(args, repository, parser):
                 proposal = validated_execution_plan(
                     {**approved_paths, "verificationCommand": approved_verifier["command"],
                      "image": approved_verifier["image"],
-                     "verificationChecks": approved_verifier.get("checks", {})},
+                     "verificationChecks": approved_verifier.get("checks", {}),
+                     "setupPaths": approved_verifier.get("setupPaths", [])},
                     ticket, args.image, workflow=args.workflow,
                 )
                 if proposal["image"] == approved_verifier["image"]:
@@ -3002,7 +3078,8 @@ def run_project(args, repository, parser):
                                              "\n".join(proposal["tests"]) or "None"))]),
                 ("Acceptance evidence", [(key, f"{value['gate']}: {value['evidence']}")
                                          for key, value in criterion_checks(ticket).items()]),
-                ("Prerequisites", verification_prerequisites(proposal, predecessor_plans or [])),
+                ("Prerequisites", verification_prerequisites(proposal, predecessor_plans or []) +
+                 ([("Bootstrap writes", ", ".join(proposal["setupPaths"]))] if proposal.get("setupPaths") else [])),
                 ("Verification", [("Workflow", execution_kind(ticket, args.workflow)),
                                    ("Image", proposal["image"]),
                                    ("Arguments", json.dumps(proposal["verificationCommand"], ensure_ascii=True)),
@@ -3062,6 +3139,7 @@ def run_project(args, repository, parser):
                     ("Verifier image", proposal["image"]),
                     ("Verifier command", json.dumps(proposal["verificationCommand"], ensure_ascii=False)),
                     *verification_prerequisites(proposal, predecessors),
+                    *([("Bootstrap writes", ", ".join(proposal["setupPaths"]))] if proposal.get("setupPaths") else []),
                     *((category.title(), json.dumps(command, ensure_ascii=False))
                       for category, command in proposal.get("verificationChecks", {}).items()),
                 ]))
@@ -3110,7 +3188,7 @@ def run_project(args, repository, parser):
                     return
                 current_project = execution_project(ticket, proposal)
                 current_workspace = Workspace(path, proposal["image"], proposal["verificationCommand"],
-                                              proposal.get("verificationChecks"))
+                                              proposal.get("verificationChecks"), proposal.get("setupPaths"))
             elif not args.image:
                 raise ValueError("Configure a trusted verification image with --image")
             permissions = settings.get("permissions", {})

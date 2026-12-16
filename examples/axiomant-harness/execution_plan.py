@@ -115,9 +115,15 @@ def validated_execution_plan(value, ticket, image_override=None, *, workflow="cl
 
     command = validate_command(value.get("verificationCommand"))
     checks = value.get("verificationChecks", {})
-    if not isinstance(checks, dict) or set(checks) - {"smoke", "regression", "quality", "browser"}:
-        raise ValueError("Optional verificationChecks may contain browser, smoke, regression and quality commands.")
+    if not isinstance(checks, dict) or set(checks) - {"setup", "smoke", "regression", "quality", "browser"}:
+        raise ValueError("Optional verificationChecks may contain setup, browser, smoke, regression and quality commands.")
     checks = {category: validate_command(args) for category, args in checks.items()}
+    setup_paths = paths("setupPaths") if "setupPaths" in value else []
+    if setup_paths and ("setup" not in checks or bootstrap or direct):
+        raise ValueError("Inline setupPaths require a classic ticket and a setup check.")
+    for path in setup_paths:
+        if not any(path == scope or path.startswith(scope + "/") for scope in implementation):
+            raise ValueError(f"Setup path {path} needs approved implementation write access.")
     if not bootstrap and not direct and command[:2] == ["sh", "-c"] and len(command) == 3:
         # Split this common proposal so the red gate reaches npm test and build runs on green.
         if re.fullmatch(r"npm run build\s*&&\s*npm (?:run )?test", command[2].strip()):
@@ -155,7 +161,8 @@ def validated_execution_plan(value, ticket, image_override=None, *, workflow="cl
         raise ValueError("Propose a pinned Playwright browser image, or supply a configured browser image with --image.")
 
     return {"implementation": implementation, "tests": tests, "image": image,
-            "verificationCommand": command, **({"verificationChecks": checks} if checks else {})}
+            "verificationCommand": command, **({"verificationChecks": checks} if checks else {}),
+            **({"setupPaths": setup_paths} if setup_paths else {})}
 
 
 def validate_command(command):
