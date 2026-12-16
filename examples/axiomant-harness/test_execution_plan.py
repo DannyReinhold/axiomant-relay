@@ -590,3 +590,97 @@ class ExecutionApprovalTest(unittest.TestCase):
             self.assertNotIn("FAILED", output.getvalue())
             self.assertEqual(len(attempts), 3)
             self.assertIn("Vitest missing", propose.call_args.args)
+
+
+class DependencyApprovalTest(unittest.TestCase):
+    def test_orders_open_transitive_dependencies_once(self):
+        drafts = {
+            "T1": {},
+            "T2": {"dependsOn": ["T1"]},
+            "T3": {"dependsOn": ["T1"]},
+            "other": {},
+            "T5": {"dependsOn": ["T2", "T3"]},
+        }
+        self.assertEqual(harness.dependency_order("T5", drafts, set()), ["T1", "T2", "T3", "T5"])
+        self.assertEqual(harness.dependency_order("T5", drafts, {"T1", "T2"}), ["T3", "T5"])
+        with self.assertRaisesRegex(ValueError, "missing ticket T4"):
+            harness.dependency_order("T5", {**drafts, "T3": {"dependsOn": ["T4"]}}, set())
+        with self.assertRaisesRegex(ValueError, "T5 → T2 → T1 → T5"):
+            harness.dependency_order("T5", {**drafts, "T1": {"dependsOn": ["T5"]}}, set())
+
+    def run_chain(self, *, reject=False, pause=False, checkpoint=False):
+        drafts = {
+            "T1": {"id": "T1", "owner": "game", "title": "Foundation"},
+            "T2": {"id": "T2", "owner": "game", "title": "Logic", "dependsOn": ["T1"]},
+            "T5": {"id": "T5", "owner": "game", "title": "UI", "dependsOn": ["T1", "T2"]},
+            "other": {"id": "other", "owner": "game", "title": "Unrelated"},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "repo"
+            repo.mkdir()
+            harness.command(["git", "-C", str(repo), "init"])
+            base = harness.default_base(repo)
+            out = Path(directory) / "session"
+            out.mkdir()
+            state = out / "state.json"
+            state.write_text(json.dumps({"drafts": drafts}), encoding="utf-8")
+            cmdline = ["harness.py", "--repository", str(repo), "--base", base,
+                       "--model", "fixture", "--out", str(out), "--plain"]
+            attempts = []
+
+            def propose(agent, workspace, initial, ticket, *args, predecessor_plans=(), **kwargs):
+                earlier = {"T1": [], "T2": ["T1"], "T5": ["T1", "T2"]}
+                already_implemented = json.loads(state.read_text()).get("approved", [])
+                self.assertEqual([item["ticket"]["id"] for item in predecessor_plans],
+                                 [key for key in earlier[ticket["id"]] if key not in already_implemented])
+                return {**PLAN, "implementation": [f"{ticket['id']}.txt"]}
+
+            def implement(agent, workspace, initial, project, ticket, **kwargs):
+                key = ticket["id"]
+                for dependency in ticket.get("dependsOn", []):
+                    self.assertEqual(workspace.git("show", f"{initial}:{dependency}.txt").strip(), dependency)
+                self.assertEqual(project["owners"][ticket["owner"]]["implementation"], [f"{key}.txt"])
+                attempts.append(key)
+                if pause and attempts == ["T1", "T2"]:
+                    if checkpoint:
+                        (workspace.path / "T2.txt").write_text("staged work\n", encoding="utf-8")
+                        workspace.git("add", "T2.txt")
+                        workspace.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Partial T2")
+                        kwargs["save_checkpoint"]({"stage": "coder", "head": workspace.git("rev-parse", "HEAD").strip()})
+                    raise ValueError("fixture failure")
+                if checkpoint and attempts == ["T1", "T2", "T2"]:
+                    saved = kwargs["resume"]
+                    self.assertIsNotNone(saved)
+                    self.assertEqual(workspace.git("show", f"{saved['head']}:T2.txt").strip(), "staged work")
+                    workspace.git("reset", "--hard", saved["head"])
+                (workspace.path / f"{key}.txt").write_text(key + "\n", encoding="utf-8")
+                workspace.git("add", f"{key}.txt")
+                workspace.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", key)
+                return workspace.git("rev-parse", "HEAD").strip()
+
+            inputs = ["/approve T5", "n" if reject else "", "/quit"]
+            if pause:
+                inputs = ["/approve T5", "", "/approve T5", "", "/quit"]
+            with patch.dict(os.environ, {"RELAY_MODEL_ENDPOINT": "http://127.0.0.1:1"}), patch(
+                "sys.argv", cmdline
+            ), patch("harness.propose_execution", side_effect=propose), patch(
+                "harness.implementation", side_effect=implement
+            ), patch("builtins.input", side_effect=inputs) as prompts, contextlib.redirect_stdout(io.StringIO()) as output:
+                harness.main()
+            saved = json.loads(state.read_text())
+            self.assertEqual(prompts.call_count, len(inputs))
+            self.assertNotIn("Ticket other · IMPLEMENTED", output.getvalue())
+            return attempts, saved.get("approved", [])
+
+    def test_one_confirmation_runs_dependencies_on_cumulative_snapshots(self):
+        self.assertEqual(self.run_chain(), (["T1", "T2", "T5"], ["T1", "T2", "T5"]))
+
+    def test_declining_combined_approval_runs_nothing(self):
+        self.assertEqual(self.run_chain(reject=True), ([], []))
+
+    def test_failure_stops_chain_and_retry_skips_completed_prerequisite(self):
+        self.assertEqual(self.run_chain(pause=True), (["T1", "T2", "T2", "T5"], ["T1", "T2", "T5"]))
+
+
+    def test_retry_reuses_saved_prerequisite_checkpoint(self):
+        self.assertEqual(self.run_chain(pause=True, checkpoint=True), (["T1", "T2", "T2", "T5"], ["T1", "T2", "T5"]))

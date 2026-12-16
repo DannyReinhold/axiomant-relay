@@ -300,6 +300,19 @@ approved write scope. The operator chooses when the next step requires a
 decision or permission beyond that scope.
 
 
+## Approve a ticket with prerequisites
+
+`/approve T5` includes the pending tickets in `T5`'s transitive `dependsOn`
+list. Axiomant displays their execution order, write scopes and verification
+commands for one confirmation. Tickets run sequentially, using the previous
+successful snapshot as their base. Completed tickets are skipped. Unrelated
+tickets are outside the chain even when their IDs sort before `T5`.
+
+If a ticket fails, needs a decision, or is interrupted, the chain stops there.
+Resolve the issue and use `/approve T5` to continue with the remaining tickets.
+Completed results and eligible checkpoints remain available. Once the chain
+finishes, `/apply T5` brings the cumulative snapshot into the working tree.
+
 ## Resume a chat session
 
 The output directory may be reused. Session state — conversation history,

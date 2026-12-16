@@ -57,7 +57,7 @@ CHAT_HELP = [
         ("/show ID", "View the complete ticket"),
         ("/drafts", "View all drafts as JSON"),
         ("/allow-path ID PATH", "Approve one additional implementation file for a ticket"),
-        ("/approve ID", "Review execution settings and run an eligible draft"),
+        ("/approve ID", "Approve and run a ticket with its open dependencies"),
         ("/restart ID", "Start an unfinished ticket again from the current base after confirmation"),
         ("/apply [ID]", "Bring the latest saved ticket files into the project working tree"),
     ]),
@@ -89,6 +89,38 @@ def ticket_status(ticket, approved):
     if set(ticket.get("dependsOn") or []) - approved:
         return "blocked"
     return "draft"
+
+
+def dependency_order(target, drafts, implemented):
+    """Return open prerequisites before their dependents, once per ticket."""
+    order = []
+    visited = set(implemented)
+    active = []
+
+    def visit(key):
+        if key in visited:
+            return
+        if key in active:
+            cycle = active[active.index(key):] + [key]
+            raise ValueError(f"Ticket dependency cycle: {' → '.join(cycle)}.")
+        if key not in drafts:
+            if active:
+                raise ValueError(f"Ticket {active[-1]} depends on missing ticket {key}.")
+            raise ValueError(f"Ticket {key} does not exist.")
+        dependencies = drafts[key].get("dependsOn")
+        if dependencies is None:
+            dependencies = []
+        if not isinstance(dependencies, list) or not all(isinstance(item, str) and item for item in dependencies):
+            raise ValueError(f"Ticket {key} has an invalid dependsOn list.")
+        active.append(key)
+        for dependency in dependencies:
+            visit(dependency)
+        active.pop()
+        visited.add(key)
+        order.append(key)
+
+    visit(target)
+    return order
 
 
 def print_tickets(drafts, approved, terminal, execution_status):
@@ -1247,7 +1279,7 @@ def plan(agent, workspace, base, project, history, drafts, memory=None, *, escal
 
 
 def propose_execution(agent, workspace, base, ticket, image, earlier, unavailable=None, *,
-                      workflow="classic", locked_scope=None):
+                      workflow="classic", locked_scope=None, predecessor_plans=None):
     proposal = {}
     blocker = None
 
@@ -1275,6 +1307,13 @@ def propose_execution(agent, workspace, base, ticket, image, earlier, unavailabl
     )
     context = {"ticket": ticket, "imageOverride": image, "previousOwnerPlan": earlier,
                "previousVerificationFailure": unavailable, "workflow": workflow}
+    if predecessor_plans:
+        context["plannedPredecessors"] = predecessor_plans
+        context["dependencyPlanning"] = (
+            "Repository reads see the current base. These predecessors will be implemented and verified before "
+            "this ticket runs. Use their declared artifacts and execution plans when selecting paths and checks. "
+            "Flag a missing prerequisite that the listed tickets will not supply."
+        )
     tools["report_verifier_blocker"] = (
         tool("report_verifier_blocker", "Record a missing prerequisite for actual offline verification", "reason"),
         report_blocker,
@@ -2578,7 +2617,7 @@ def run_project(args, repository, parser):
         workspace = Workspace(path, args.image, verification)
         workspace.git("checkout", "--detach", base)
 
-        def select_execution(ticket, *, reuse_approved=False):
+        def select_execution(ticket, *, reuse_approved=False, prepare_only=False, predecessor_plans=None):
             key = ticket["id"]
             cached = execution_plans.get(key)
             saved = workflow_checkpoints.get(key)
@@ -2645,6 +2684,8 @@ def run_project(args, repository, parser):
                 options = {"workflow": args.workflow} if args.workflow != "classic" else {}
                 if environment_pause:
                     options["locked_scope"] = saved["identity"]["project"]["owners"][ticket["owner"]]
+                if predecessor_plans:
+                    options["predecessor_plans"] = predecessor_plans
                 try:
                     proposal = propose_execution(agent, workspace, base, ticket, args.image, earlier, failure, **options)
                 except PlannerEscalation:
@@ -2653,6 +2694,8 @@ def run_project(args, repository, parser):
                     if environment_pause:
                         raise PlannerEscalation(f"No usable replacement verifier was proposed. {error}") from error
                     raise
+            if prepare_only:
+                return proposal
             agent.terminal.sections(f"Execution proposal · {key}", [
                 ("Write access", [("Implementation", "\n".join(proposal["implementation"])),
                                   ("Tests", ("Existing checks are read-only" if args.workflow == "direct" or ticket.get("kind") == "direct" else
@@ -2673,7 +2716,59 @@ def run_project(args, repository, parser):
             agent.event("harness", "execution.approved", {"ticket": key, "base": base, **proposal})
             return proposal
 
-        def execute(ticket, *, scope_confirmed=False, allow_npm_download=False):
+        def prepare_chain(target, chain):
+            statuses = ticket_execution_status()
+            proposals = {}
+            rows = []
+            for key in chain:
+                ticket = drafts[key]
+                status = statuses[key]
+                if status["status"] in ("awaiting operator", "escalated"):
+                    raise ValueError(f"Ticket {key} needs a decision. Use /show {key} for details.")
+                if key != chain[0] and key in workflow_checkpoints:
+                    raise ValueError(
+                        f"Ticket {key} has saved work. Resolve its checkpoint before running this dependency chain."
+                    )
+                if project is None:
+                    predecessors = [{"ticket": drafts[dependency], "execution": proposals[dependency]}
+                                    for dependency in dependency_order(key, drafts, approved)[:-1]]
+                    try:
+                        proposal = select_execution(ticket, prepare_only=True, predecessor_plans=predecessors)
+                    except (ValueError, RuntimeError) as error:
+                        raise ValueError(f"Could not prepare ticket {key}. {error}") from error
+                    proposals[key] = proposal
+                else:
+                    if not args.image:
+                        raise ValueError("Configure a trusted verification image with --image")
+                    if ticket["owner"] not in project["owners"]:
+                        raise ValueError(f"Ticket {key} has no configured owner.")
+                    owner = project["owners"][ticket["owner"]]
+                    proposal = {"implementation": owner.get("implementation", []), "tests": owner.get("tests", []),
+                                "image": args.image, "verificationCommand": verification}
+                rows.append((key, [
+                    ("Title", ticket.get("title", key)),
+                    ("Workflow", execution_kind(ticket, args.workflow)),
+                    ("Implementation writes", ", ".join(proposal["implementation"])),
+                    ("Test paths", (", ".join(proposal["tests"]) or "None") +
+                     (" (read-only)" if execution_kind(ticket, args.workflow) == "direct" else "")),
+                    ("Verifier image", proposal["image"]),
+                    ("Verifier command", json.dumps(proposal["verificationCommand"], ensure_ascii=False)),
+                    *((category.title(), json.dumps(command, ensure_ascii=False))
+                      for category, command in proposal.get("verificationChecks", {}).items()),
+                ]))
+            agent.terminal.sections(f"Dependency execution · {target}", [
+                ("Run order", [("Tickets", " → ".join(chain)),
+                               ("Verification", "Offline. Each ticket runs on the completed predecessor snapshot.")]),
+                *rows,
+            ], accent="yellow")
+            if not confirm_execution(f"{clean(target)} and its open prerequisites"):
+                agent.terminal.status("Execution cancelled", "The dependency chain was not started.", style="yellow")
+                agent.event("operator", "chain.cancelled", {"target": target, "tickets": chain})
+                return None
+            agent.event("operator", "chain.approved", {"target": target, "tickets": chain, "base": base})
+            return proposals
+
+        def execute(ticket, *, scope_confirmed=False, allow_npm_download=False, chain_proposal=None):
             nonlocal base
             detail = ticket_execution_status().get(ticket["id"], {})
             if detail.get("nextStage") == "operator-decision":
@@ -2693,7 +2788,15 @@ def run_project(args, repository, parser):
             current_project = project
             current_workspace = workspace
             if project is None:
-                proposal = select_execution(ticket, reuse_approved=scope_confirmed)
+                proposal = chain_proposal
+                if proposal is None:
+                    proposal = select_execution(ticket, reuse_approved=scope_confirmed)
+                else:
+                    key = ticket["id"]
+                    execution_plans[key] = {"ticket": ticket, "base": base, "settings": proposal,
+                                            "workflow": args.workflow}
+                    save_state()
+                    agent.event("harness", "execution.approved", {"ticket": key, "base": base, **proposal})
                 if proposal is None:
                     return
                 current_project = execution_project(ticket, proposal)
@@ -3147,10 +3250,19 @@ def run_project(args, repository, parser):
                         if escalation:
                             agent.terminal.result(f"Ticket {key}", "ESCALATED", escalation["findings"],
                                                   accent="red", markdown=True)
-                    elif ticket_status(ticket, approved) != "draft":
+                    elif key in approved or (action == "/restart" and ticket_status(ticket, approved) != "draft"):
                         print(f"Ticket {key} is {ticket_status(ticket, approved)}. Use /show {key} for details.")
                     else:
+                        target = key
+                        chain = []
                         try:
+                            chain = dependency_order(target, drafts, approved) if action == "/approve" else [target]
+                            if len(chain) > 1:
+                                proposals = prepare_chain(target, chain)
+                                if proposals is None:
+                                    continue
+                            else:
+                                proposals = {}
                             if action == "/restart" and key in workflow_checkpoints:
                                 saved = workflow_checkpoints[key]
                                 try:
@@ -3173,7 +3285,13 @@ def run_project(args, repository, parser):
                                 agent.event("operator", "workflow.restarted", {
                                     "ticket": key, "discardedCheckpoint": saved["workflow"]["head"], "base": base,
                                 })
-                            execute(ticket)
+                            for key in chain:
+                                ticket = drafts[key]
+                                execute(ticket, scope_confirmed=key in proposals, chain_proposal=proposals.get(key))
+                                if key not in approved:
+                                    break
+                            if len(chain) > 1 and target in approved:
+                                agent.event("harness", "chain.completed", {"target": target, "tickets": chain, "commit": base})
                         except KeyboardInterrupt:
                             record_outcome(ticket, "cancelled", "Execution interrupted")
                             workspace.git("reset", "--hard", base)
@@ -3204,6 +3322,10 @@ def run_project(args, repository, parser):
                             record_outcome(ticket, "failed", str(error))
                             workspace.git("reset", "--hard", base)
                             agent.terminal.result(f"Ticket {key}", "FAILED", str(error), accent="red")
+                        finally:
+                            if len(chain) > 1 and target not in approved and any(item in approved for item in chain):
+                                agent.terminal.status("Dependency chain paused",
+                                    f"Completed tickets are saved. Use /approve {target} to continue.", style="yellow")
                 elif action == "/retry":
                     if failed_turn is not None:
                         line = failed_turn
