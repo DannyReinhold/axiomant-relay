@@ -754,3 +754,34 @@ class CoderGateTest(unittest.TestCase):
                                         {"owners": {"game": {"tests": ["tests"], "implementation": ["index.html"]}}},
                                         {"id": "TICKET-1", "owner": "game"}), "commit")
         self.assertEqual(roles, ["test-engineer", "test-reviewer", "coder", "progress-reviewer", "reviewer"])
+
+class WrappedVerificationTest(unittest.TestCase):
+    def test_offline_shell_check_receives_dependencies_and_preserves_timeout_output(self):
+        workspace = Workspace(Path("workspace"), "node:22", ["bash", "scripts/smoke.sh"],
+                              environment={"npmManifest": "package.json"})
+        timeout = subprocess.TimeoutExpired("docker", 180, output=b"Starting preview",
+                                            stderr=b"Last diagnostic")
+        with patch.object(workspace, "provision_npm", return_value="sha256:prepared"), patch(
+            "harness.subprocess.run", side_effect=[timeout, subprocess.CompletedProcess([], 0)]
+        ) as run:
+            result = workspace.verify()
+        self.assertTrue(result["timedOut"])
+        self.assertEqual(result["exitCode"], 124)
+        self.assertIn("Starting preview", result["log"])
+        self.assertIn("Last diagnostic", result["log"])
+        args = run.call_args_list[0].args[0]
+        self.assertEqual(args[args.index("--network") + 1], "none")
+        self.assertIn("sha256:prepared", args)
+        self.assertIn("npm_config_offline=true", args[args.index("-ec") + 1])
+        self.assertEqual(run.call_args.args[0], ["docker", "rm", "-f", args[args.index("--name") + 1]])
+
+    def test_failed_install_in_prepared_wrapper_is_a_repairable_script_failure(self):
+        workspace = Workspace(Path("workspace"), "node:22", ["bash", "scripts/smoke.sh"],
+                              environment={"npmManifest": "package.json"})
+        with patch.object(workspace, "provision_npm", return_value="sha256:prepared"), patch(
+            "harness.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 1, stdout="", stderr="npm error code ENOTCACHED\n"),
+        ):
+            result = workspace.verify()
+        self.assertEqual(result["exitCode"], 1)
+        self.assertIn("Remove package installation", result["log"])

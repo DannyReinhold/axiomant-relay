@@ -375,3 +375,17 @@ class BootstrapRecoveryTest(unittest.TestCase):
         self.assertEqual(roles, ["bootstrap"] * 3 + ["planner-recovery", "bootstrap", "planner-recovery"])
         self.assertEqual(workspace.verify.call_count, 4)
         self.assertIsNone(legacy_recovery_stage(saved[-1]))
+
+    def test_declared_environment_survives_plan_and_workspace_settings(self):
+        environment = {"tools": ["bash", "node", "npm", "curl"], "npmManifest": "package.json"}
+        ticket = {"kind": "bootstrap", "environment": environment}
+        proposal = validated_execution_plan(
+            {"implementation": ["package.json", "scripts"], "tests": [], "image": "node:22",
+             "verificationCommand": ["bash", "scripts/smoke.sh"]}, ticket)
+        self.assertEqual(proposal["environment"], environment)
+        workspace = Workspace(Path("."), proposal["image"], proposal["verificationCommand"],
+                              environment=proposal["environment"])
+        self.assertTrue(workspace.needs_npm)
+        self.assertEqual(workspace.verification_settings()["environment"], environment)
+        with self.assertRaisesRegex(ValueError, "carry forward"):
+            validated_execution_plan({**proposal, "environment": {}}, ticket)

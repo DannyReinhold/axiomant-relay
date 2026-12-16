@@ -22,7 +22,7 @@ import uuid
 from chat_input import ChatInput
 from model_stream import ModelError, ModelOutputLimit, Progress, RepeatedModelOutput, check_finish_reason, read_stream
 from context_budget import ContextBudget, compact_history, dump, redact_images
-from execution_plan import browser_command, criterion_checks, playwright_config, validate_bootstrap_criteria, IMAGE_REFERENCE, confirm_execution, execution_project, validate_write_path, validated_execution_plan
+from execution_plan import browser_command, criterion_checks, playwright_config, validate_bootstrap_criteria, IMAGE_REFERENCE, confirm_execution, execution_project, validate_write_path, validated_execution_plan, validate_environment
 from terminal import Terminal, clean
 from patch_format import normalize_patch
 from verification_contract import (browser_evidence, acceptance_evidence, acceptance_runner,
@@ -183,6 +183,13 @@ def npm_verifier(arguments):
     return PurePosixPath(arguments[0]).name in ("npm", "npx") or acceptance_runner(arguments) == "vitest"
 
 
+def npm_preparation_required(proposal, *, legacy_bootstrap=False):
+    commands = [proposal["verificationCommand"], *proposal.get("verificationChecks", {}).values()]
+    return (bool(proposal.get("environment", {}).get("npmManifest"))
+            or any(npm_verifier(command) for command in commands)
+            or (legacy_bootstrap and matches("package.json", proposal.get("implementation", ()))))
+
+
 def npm_download_choice(reason):
     return {
         "question": verifier_blocker_message(reason) + "\n\n"
@@ -211,7 +218,7 @@ class WritePathDenied(ValueError):
 
 
 class Workspace:
-    def __init__(self, path, image, verification, checks=None, setup_paths=None):
+    def __init__(self, path, image, verification, checks=None, setup_paths=None, environment=None):
         self.path = path
         self.image = image
         self.verification = verification
@@ -220,7 +227,11 @@ class Workspace:
         self.allow_npm_download = False
         self.project_npm_download = False
         self.project_files = []
-        self.needs_npm = bool(verification and npm_verifier(verification))
+        self.environment = environment or {}
+        self.needs_npm = bool(verification and npm_preparation_required({
+            "verificationCommand": verification, "verificationChecks": self.checks,
+            "environment": self.environment,
+        }))
 
     def git(self, *args, data=None):
         return command(["git", "-C", str(self.path), *args], data=data)
@@ -234,7 +245,8 @@ class Workspace:
     def verification_settings(self):
         return {"image": self.image, "command": self.verification, "network": "disabled",
                 **({"checks": self.checks} if self.checks else {}),
-                **({"setupPaths": self.setup_paths} if self.setup_paths else {})}
+                **({"setupPaths": self.setup_paths} if self.setup_paths else {}),
+                **({"environment": self.environment} if self.environment else {})}
 
     def preflight(self):
         if (acceptance_runner(self.verification) == "playwright" or "browser" in self.checks):
@@ -245,6 +257,11 @@ class Workspace:
                 'echo "Missing Chromium in the approved Playwright image" >&2; exit 127',
                 [],
             )
+        for name in self.environment.get("tools", []):
+            if name != self.verification[0]:
+                self.run_verifier_container(
+                    'command -v "$1" >/dev/null || { echo relay-verifier-missing >&2; exit 127; }', [name],
+                )
         executable = self.verification[0]
         if "/" in executable and not executable.startswith("/"):
             return {"status": "deferred", "reason": "Repository-relative executable may be created by the ticket"}
@@ -382,16 +399,34 @@ class Workspace:
             "--pids-limit", "256", "--memory", "4g", "--read-only", "--tmpfs", temporary_mount,
             "--env", "HOME=/tmp", "--workdir", "/tmp", "--entrypoint", "/bin/sh",
         ]
+        container_name = None
         if mount_workspace:
-            args.extend(["--mount", f"type=bind,src={self.path},dst=/work,readonly"])
+            container_name = f"axiomant-verify-{uuid.uuid4().hex}"
+            args.extend(["--name", container_name, "--mount", f"type=bind,src={self.path},dst=/work,readonly"])
         args.extend([image_override or self.image, "-ec", script, "relay-verify", *command_args])
         try:
             run = subprocess.run(args, capture_output=True, timeout=180, encoding="utf-8", errors="replace")
         except FileNotFoundError as error:
             raise VerificationEnvironmentError("Docker executable not found on the host") from error
         except subprocess.TimeoutExpired as error:
-            raise VerificationEnvironmentError(f"Verification timed out in {self.image} after 180s") from error
+            message = f"Verification timed out in {self.image} after 180s"
+            streams = [part.decode("utf-8", "replace") if isinstance(part, bytes) else part or ""
+                       for part in (error.stdout, error.stderr)]
+            log = message + "\n" + "\n".join(streams)[-MAX_TEXT:]
+            if container_name:
+                try:
+                    subprocess.run(["docker", "rm", "-f", container_name], capture_output=True, timeout=10)
+                except (OSError, subprocess.TimeoutExpired):
+                    log += "\nCould not confirm cleanup of the timed-out container."
+                return {"exitCode": 124, "log": log, "timedOut": True}
+            raise VerificationEnvironmentError(log) from error
         log = (run.stdout + run.stderr)[-MAX_TEXT:]
+        if (mount_workspace and image_override and run.returncode not in (0, 125, 126, 127)
+                and dependency_setup_failed(log) and not native_loader_failed(log)
+                and not npm_verifier(command_args)):
+            return {"exitCode": run.returncode, "log": log +
+                    "\nThe wrapper ran with prepared npm dependencies. Remove package installation from "
+                    "the wrapper and use the provided node_modules."}
         if run.returncode in (125, 126, 127) or (run.returncode and (not mount_workspace or dependency_setup_failed(log))):
             if not mount_workspace and "relay-verifier-missing" in run.stderr.splitlines():
                 log = log.replace("relay-verifier-missing", "").strip()
@@ -1241,6 +1276,7 @@ def plan(agent, workspace, base, project, history, drafts, memory=None, *, escal
         if kind == "bootstrap" and project is not None and owner != project.get("bootstrapOwner"):
             raise ValueError("Use the configured bootstrap owner for a bootstrap ticket")
         validate_bootstrap_criteria(ticket, required=True)
+        validate_environment(ticket.get("environment", {}))
         drafts[ticket["id"]] = ticket
         return {"draft": ticket["id"], "awaitingOperatorApproval": True}
 
@@ -1517,6 +1553,10 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
     workflow = execution_kind(ticket, workflow)
     run_info = {"ticket": ticket.get("id"), "workflow": workflow, "runId": run_id, "resumed": resume is not None}
     direct = workflow == "direct"
+    if isinstance(workspace, Workspace) and workflow == "bootstrap" and not workspace.environment:
+        # Older bootstrap plans expressed their dependency manifest through the approved write scope.
+        workspace.needs_npm = workspace.needs_npm or matches(
+            "package.json", project["owners"][ticket["owner"]].get("implementation", ()))
     owner = project["owners"][ticket["owner"]]
     all_tests = tuple(path for item in project["owners"].values() for path in item.get("tests", []))
     verification = workspace.verification_settings()
@@ -1534,9 +1574,10 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
 
     context["workflow"] = "bootstrap" if ticket.get("kind") == "bootstrap" else "direct" if direct else "classic"
     context["dependencyPreparation"] = {
+        "npmManifest": "package.json" if isinstance(workspace, Workspace) and workspace.needs_npm else None,
         "npmDownloadsPreapproved": getattr(workspace, "project_npm_download", False) is True,
         "policy": "Tests run offline. The harness prepares npm dependencies from the current package.json and "
-                  "lockfile before verification, using the cache or an approved download. Changes to implementation "
+                  "lockfile before verification, using the cache or an approved download. Use those installed modules. Do not run npm ci, npm install or browser downloads inside a check. Changes to implementation "
                   "dependencies belong to the coder. Judge the red test suite on its actual failure and coverage. "
                   "A dependency that the coder still needs to declare is not itself a reason to reject a valid red. "
                   "A lockfile is optional for npm preparation. Without it the harness uses npm install.",
@@ -1876,8 +1917,10 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
                       "omittedTestSuites": omitted}
             if known_files:
                 result["changedSuiteCoverage"] = (len(known_files) - len(omitted)) / len(known_files) if executed else 0
-            if not executed or omitted:
-                if not executed and "config.webServer" in result.get("log", ""):
+            if result.get("timedOut") or not executed or omitted:
+                if result.get("timedOut"):
+                    reason = result["log"]
+                elif not executed and "config.webServer" in result.get("log", ""):
                     reason = ("The Playwright server never became ready. Check readiness independently "
                               "of product files that the Coder has yet to create.")
                 elif not executed:
@@ -2107,7 +2150,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
         role = {"test-repair": "test-engineer", "test-setup": "bootstrap"}.get(stage, stage)
         environment_blocked = escalation["source"] == "verification-environment"
         blocked_command = (escalation.get("verificationGate") or {}).get("command") or verification["command"]
-        can_prepare_npm = (environment_blocked and npm_verifier(blocked_command)
+        can_prepare_npm = (environment_blocked and (npm_verifier(blocked_command) or getattr(workspace, "needs_npm", False) is True)
                            and (workspace.path / "package.json").is_file()
                            and bool(re.search(r"\b(?:ENOTCACHED|EAI_AGAIN|ENOTFOUND|ENETUNREACH)\b"
                                               r"|\b(?:vitest|jest|tsc|vite|playwright): (?:not found|command not found)",
@@ -2401,6 +2444,7 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             setup_started = time.monotonic()
             checker = Workspace(workspace.path, workspace.image, arguments)
             checker.project_npm_download = workspace.project_npm_download
+            checker.needs_npm = checker.needs_npm or workspace.needs_npm
             checker.allow_npm_download = workspace.allow_npm_download
             try:
                 result = checker.verify()
@@ -2959,8 +3003,8 @@ def run_project(args, repository, parser):
 
         def verification_prerequisites(proposal, predecessor_plans=()):
             commands = [proposal["verificationCommand"], *proposal.get("verificationChecks", {}).values()]
-            rows = [("Executables", ", ".join(dict.fromkeys(command[0] for command in commands)) + " (checked at startup)")]
-            if any(npm_verifier(command) for command in commands):
+            rows = [("Executables", ", ".join(dict.fromkeys([*(command[0] for command in commands), *proposal.get("environment", {}).get("tools", [])])) + " (checked at startup)")]
+            if npm_preparation_required(proposal):
                 manifest = workspace.git("ls-tree", "--name-only", base, "--", "package.json").strip()
                 if manifest:
                     source = "Present at the current base"
@@ -2971,22 +3015,27 @@ def run_project(args, repository, parser):
                 else:
                     source = "Missing from the base and declared implementation paths"
                 rows.append(("npm manifest", source))
-                downloads = settings.get("permissions", {}).get("npm-download") == "allow"
+                policy = settings.get("permissions", {}).get("npm-download")
+                downloads = policy == "allow"
+                ticket_grant = policy is None and proposal.get("environment", {}).get("npmManifest")
                 rows.append(("npm cache", "Checked after the manifest exists. " +
                              ("Downloads are already authorized." if downloads else
-                              "A cache miss requires download permission.")))
+                              "Approving this plan allows downloads for this ticket's declared npm manifest."
+                              if ticket_grant else "A cache miss requires download permission.")))
             if browser_command(proposal):
                 rows.append(("Browser", "Chromium and matching Playwright runner required"))
             return rows
 
         def confirm_with_prerequisites(label, proposals):
-            commands = [command for proposal in proposals for command in (
-                proposal["verificationCommand"], *proposal.get("verificationChecks", {}).values()
-            )]
-            if not any(npm_verifier(command) for command in commands) or (
+            if not any(npm_preparation_required(proposal) for proposal in proposals) or (
                 settings.get("permissions", {}).get("npm-download") in ("allow", "ask")
             ):
                 return confirm_execution(label)
+
+            implicit_npm = any(npm_preparation_required(proposal) and
+                               not proposal.get("environment", {}).get("npmManifest") for proposal in proposals)
+            if not implicit_npm:
+                return confirm_execution(label + " with dependency preparation from the declared npm manifest")
 
             def allow_npm():
                 settings.setdefault("permissions", {})["npm-download"] = "allow"
@@ -3046,7 +3095,8 @@ def run_project(args, repository, parser):
                     {**identity["project"]["owners"][ticket["owner"]], "image": approved_verifier["image"],
                      "verificationCommand": approved_verifier["command"],
                      "verificationChecks": approved_verifier.get("checks", {}),
-                     "setupPaths": approved_verifier.get("setupPaths", [])}, ticket, workflow=args.workflow,
+                     "setupPaths": approved_verifier.get("setupPaths", []),
+                     "environment": approved_verifier.get("environment", {})}, ticket, workflow=args.workflow,
                 )
             missing_evidence = environment_pause and (
                 environment_pause["escalation"].get("verificationGate") or {}).get("missingAcceptanceEvidence")
@@ -3062,7 +3112,8 @@ def run_project(args, repository, parser):
                     {**approved_paths, "verificationCommand": approved_verifier["command"],
                      "image": approved_verifier["image"],
                      "verificationChecks": approved_verifier.get("checks", {}),
-                     "setupPaths": approved_verifier.get("setupPaths", [])},
+                     "setupPaths": approved_verifier.get("setupPaths", []),
+                     "environment": approved_verifier.get("environment", {})},
                     ticket, args.image, workflow=args.workflow,
                 )
                 if proposal["image"] == approved_verifier["image"]:
@@ -3217,17 +3268,22 @@ def run_project(args, repository, parser):
                     return
                 current_project = execution_project(ticket, proposal)
                 current_workspace = Workspace(path, proposal["image"], proposal["verificationCommand"],
-                                              proposal.get("verificationChecks"), proposal.get("setupPaths"))
+                                              proposal.get("verificationChecks"), proposal.get("setupPaths"),
+                                              proposal.get("environment"))
             elif not args.image:
                 raise ValueError("Configure a trusted verification image with --image")
             permissions = settings.get("permissions", {})
-            current_workspace.project_npm_download = permissions.get("npm-download") == "allow"
+            download_policy = permissions.get("npm-download")
+            current_workspace.project_npm_download = (
+                download_policy == "allow" or
+                (download_policy != "ask" and bool(current_workspace.environment.get("npmManifest")))
+            )
             current_workspace.allow_npm_download = allow_npm_download
             current_workspace.project_files = list(dict.fromkeys([
                 *permissions.get("files", []), *permissions.get("ticketFiles", {}).get(ticket["id"], []),
             ]))
-            if current_workspace.project_npm_download and npm_verifier(current_workspace.verification):
-                agent.terminal.status("Project permission", "npm dependency downloads allowed. Tests run offline.")
+            if current_workspace.project_npm_download and current_workspace.needs_npm:
+                agent.terminal.status("Dependency preparation", "npm dependency downloads allowed. Tests run offline.")
                 agent.event("harness", "permissions.npm_download", {"ticket": ticket["id"]})
             if ticket.get("owner") not in current_project["owners"]:
                 raise ValueError("Ticket owner is missing from the project configuration")

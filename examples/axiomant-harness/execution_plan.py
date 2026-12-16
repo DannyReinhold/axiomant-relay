@@ -79,6 +79,22 @@ def validate_bootstrap_criteria(ticket, *, required=False):
     return evidence
 
 
+def validate_environment(value):
+    """Describe prerequisites without embedding installation commands."""
+    if not isinstance(value, dict) or set(value) - {"tools", "npmManifest"}:
+        raise ValueError("environment accepts tools and npmManifest.")
+    tools = value.get("tools", [])
+    if not isinstance(tools, list) or len(tools) > 24 or any(
+        not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,63}", name) for name in tools
+    ):
+        raise ValueError("environment.tools must be a list of executable names.")
+    manifest = value.get("npmManifest")
+    if manifest is not None and manifest != "package.json":
+        raise ValueError("environment.npmManifest supports the project-root package.json.")
+    return {**({"tools": list(dict.fromkeys(tools))} if tools else {}),
+            **({"npmManifest": manifest} if manifest else {})}
+
+
 def validated_execution_plan(value, ticket, image_override=None, *, workflow="classic"):
     if not isinstance(value, dict):
         raise ValueError("Execution proposal must be a JSON object")
@@ -113,6 +129,11 @@ def validated_execution_plan(value, ticket, image_override=None, *, workflow="cl
     if not isinstance(image, str) or not IMAGE_REFERENCE.fullmatch(image):
         raise ValueError("Provide a Docker image name or digest without flags")
 
+    declared = validate_environment(ticket.get("environment", {}))
+    environment = validate_environment(value.get("environment", declared))
+    if declared and (declared.get("npmManifest") != environment.get("npmManifest")
+                     or not set(declared.get("tools", ())) <= set(environment.get("tools", ()))):
+        raise ValueError("The execution plan must carry forward the ticket environment.")
     command = validate_command(value.get("verificationCommand"))
     checks = value.get("verificationChecks", {})
     if not isinstance(checks, dict) or set(checks) - {"setup", "smoke", "regression", "quality", "browser"}:
@@ -162,7 +183,8 @@ def validated_execution_plan(value, ticket, image_override=None, *, workflow="cl
 
     return {"implementation": implementation, "tests": tests, "image": image,
             "verificationCommand": command, **({"verificationChecks": checks} if checks else {}),
-            **({"setupPaths": setup_paths} if setup_paths else {})}
+            **({"setupPaths": setup_paths} if setup_paths else {}),
+            **({"environment": environment} if environment else {})}
 
 
 def validate_command(command):

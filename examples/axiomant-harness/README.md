@@ -479,6 +479,15 @@ the Coder with a smoke check or an existing suite. `classic` and `repair` run
 test-first, with a reproducer for a repair. The first user-facing milestone
 should run through the normal entry point with the infrastructure it needs.
 
+Bootstrap tickets can declare `environment.tools` (executables supplied
+by the chosen image) and `environment.npmManifest` (the root `package.json`).
+List the packages and version requirements in the ticket specification.
+The execution proposal carries these prerequisites through approval.
+Approving an explicit npm manifest authorizes dependency preparation for
+that ticket unless the project policy is set to `ask`. All check containers
+stay offline, even when a command wraps the dependency-consuming tools
+in Bash or Node. Use the prepared modules directly in the checks.
+
 The disposable Git clone uses LF checkout defaults even on Windows.
 Each gate command gets its own offline container. Follow-up checks inherit
 the primary npm command's prepared dependencies. A smoke probe must start

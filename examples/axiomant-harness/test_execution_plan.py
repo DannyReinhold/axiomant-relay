@@ -684,3 +684,33 @@ class DependencyApprovalTest(unittest.TestCase):
 
     def test_retry_reuses_saved_prerequisite_checkpoint(self):
         self.assertEqual(self.run_chain(pause=True, checkpoint=True), (["T1", "T2", "T2", "T5"], ["T1", "T2", "T5"]))
+
+class BootstrapApprovalTest(unittest.TestCase):
+    def test_explicit_npm_preparation_is_approved_with_the_ticket_only(self):
+        for policy in (None, "ask"):
+            with self.subTest(policy=policy), tempfile.TemporaryDirectory() as directory:
+                repo = Path(directory).resolve()
+                harness.current_repository(repo)
+                out = repo / ".git" / "axiomant-harness"
+                out.mkdir()
+                environment = {"tools": ["bash", "npm"], "npmManifest": "package.json"}
+                ticket = {**TICKET, "kind": "bootstrap", "environment": environment}
+                key = ticket["id"]
+                proposal = {**PLAN, "tests": [], "implementation": ["package.json", "scripts"],
+                            "verificationCommand": ["bash", "scripts/smoke.sh"], "environment": environment}
+                state = out / "state.json"
+                state.write_text(json.dumps({"drafts": {key: ticket}}), encoding="utf-8")
+                settings = out / "settings.json"
+                settings.write_text(json.dumps({"permissions": {"npm-download": policy} if policy else {}}),
+                                    encoding="utf-8")
+                cmdline = ["harness.py", "--repository", str(repo), "--model", "fixture", "--plain"]
+                with patch("sys.argv", cmdline), patch("harness.propose_execution", return_value=proposal), patch(
+                    "harness.implementation", side_effect=ValueError("test run stopped")
+                ) as implement, patch("builtins.input", side_effect=[
+                    f"/approve {key}", "", "/quit",
+                ]), contextlib.redirect_stdout(io.StringIO()):
+                    harness.main()
+                workspace = implement.call_args.args[1]
+                self.assertTrue(workspace.needs_npm)
+                self.assertEqual(workspace.project_npm_download, policy is None)
+                self.assertEqual(json.loads(settings.read_text())["permissions"].get("npm-download"), policy)
