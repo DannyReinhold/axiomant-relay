@@ -10,7 +10,12 @@ review loops and repository tools. Separate runner integration remains open.
 New planning sessions use the team workflow. Discuss the outcome with the
 Planner. When the brief is ready, the Domain Expert creates independently
 useful tickets and the Technical Expert specifies the architecture, tooling,
-acceptance evidence and ordered assignments for each ticket. Use `/show ID`
+acceptance evidence and ordered assignments for each ticket. An independent
+Domain Reviewer checks the confirmed brief and acceptance criteria before
+technical planning. The Domain Expert corrects named criteria and the reviewer
+checks the result again. Findings are saved for interrupted runs. The technical
+assignment includes an example of a verification step with structured
+acceptance IDs in `covers`. Use `/show ID`
 to inspect the concepts and `/approve ID` to approve the assignments and their
 prerequisites. Existing tickets keep their original workflow. Use
 `--workflow classic` or `--workflow direct` to draft legacy tickets.

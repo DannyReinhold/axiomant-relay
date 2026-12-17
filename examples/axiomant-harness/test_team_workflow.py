@@ -69,6 +69,8 @@ class TeamWorkflowTest(unittest.TestCase):
                 tools["plan_team"][1]("Build a board with starting pieces.")
             elif role == "domain-expert":
                 tools["submit_domain_concept"][1](**DOMAIN)
+            elif role == "domain-reviewer":
+                tools["submit_domain_review"][1](issues=[])
             elif role == "technical-expert":
                 self.assertNotIn("conversation", context)
                 tools["submit_technical_concept"][1](**CONCEPT)
@@ -119,7 +121,7 @@ class TeamWorkflowTest(unittest.TestCase):
             self.assertEqual(state["approved"], ["T1"], terminal.getvalue())
             self.assertEqual((repo / "src/index.html").read_text(), "<div>pieces</div>\n")
             self.assertIn("All tests passed", (repo / ".axiomant/knowledge/domain/T1.md").read_text())
-        self.assertEqual(calls, ["planner", "domain-expert", "technical-expert", "devops", "test-engineer",
+        self.assertEqual(calls, ["planner", "domain-expert", "domain-reviewer", "technical-expert", "devops", "test-engineer",
                                  "test-reviewer", "coder", "coder", "coder", "reviewer"])
 
     def test_repeated_trace_error_restarts_focused_and_checkpoint_survives_restart(self):
@@ -144,6 +146,8 @@ class TeamWorkflowTest(unittest.TestCase):
             experts.append((role, context.get("assignment")))
             if role == "domain-expert":
                 return reply("submit_domain_concept", **domain)
+            if role == "domain-reviewer":
+                return reply("submit_domain_review", issues=[])
             tool = next(x["function"] for x in body["tools"] if x["function"]["name"] == "submit_technical_concept")
             step_fields = tool["parameters"]["properties"]["steps"]["items"]["properties"]
             self.assertNotIn("criteria", step_fields)
@@ -179,7 +183,7 @@ class TeamWorkflowTest(unittest.TestCase):
             completed = json.loads(state_file.read_text())
             self.assertEqual(list(completed["drafts"]), ["T1", "T2"])
             self.assertEqual(completed["teamPlanningCheckpoint"], {})
-        self.assertEqual(experts, [("domain-expert", None), ("technical-expert", "T1"),
+        self.assertEqual(experts, [("domain-expert", None), ("domain-reviewer", None), ("technical-expert", "T1"),
                                    *[("technical-expert", "T2")] * 4])
 
     def test_infers_only_unique_green_consuming_test_gate(self):
@@ -209,7 +213,7 @@ class TeamWorkflowTest(unittest.TestCase):
         concept["steps"][5].pop("covers")
         ticket = {"id": "T1", "title": "Board", "dependsOn": [], "acceptance": [{"id": "AC1"}]}
         checkpoint = {"brief": "Original confirmed brief", "base": "same",
-                      "tickets": {"T1": ticket},
+                      "tickets": {"T1": ticket}, "domainReviewed": True,
                       "rejection": {"role": "technical-expert", "assignment": "T1", "proposal": concept}}
         from unittest.mock import Mock
         workspace, agent = Mock(), Mock()
@@ -220,3 +224,41 @@ class TeamWorkflowTest(unittest.TestCase):
         agent.run.assert_not_called()
         self.assertEqual(drafts["T1"]["team"]["steps"][4]["covers"], ["AC1"])
         self.assertEqual(checkpoint, {})
+
+    def test_domain_review_repairs_turn_order_before_technical_planning(self):
+        ticket = {"id": "T1", "title": "En passant", "specification": "Standard chess",
+                  "userOutcome": "Play a legal capture", "domainKnowledge": "Standard chess rules",
+                  "dependsOn": [], "acceptance": [{"id": "AC1", "given": "An en passant target",
+                    "when": "White captures en passant", "then": "White is to move"}],
+                  "team": {"obsolete": True}}
+        checkpoint = {"brief": "Implement standard chess", "base": "same", "tickets": {"T1": ticket}}
+        snapshots = []
+        roles = []
+        from unittest.mock import Mock
+        workspace, agent = Mock(), Mock()
+        workspace.git.return_value = ""
+
+        def run(role, context, tools, **kwargs):
+            roles.append(role)
+            if role == "domain-reviewer":
+                criterion = context["domainTickets"]["T1"]["acceptance"][0]
+                issues = ([{"ticket": "T1", "criterion": "AC1", "finding": "A White move passes play to Black."}]
+                          if criterion["then"] == "White is to move" else [])
+                tools["submit_domain_review"][1](issues=issues)
+            elif role == "domain-expert":
+                tools["submit_domain_corrections"][1](corrections=[{"ticket": "T1", "criterion": "AC1",
+                    "given": "An en passant target", "when": "White captures en passant", "then": "Black is to move"}])
+            else:
+                self.assertEqual(role, "technical-expert")
+                self.assertEqual(context["domainAssignment"]["acceptance"][0]["then"], "Black is to move")
+                self.assertEqual(context["coverageExample"]["covers"], ["AC1"])
+                self.assertNotIn("team", ticket)
+                tools["submit_technical_concept"][1](**CONCEPT)
+
+        agent.run.side_effect = run
+        drafts = {}
+        harness.team_plan(agent, workspace, "same", None, drafts, "Implement standard chess", checkpoint=checkpoint,
+                          save=lambda: snapshots.append(json.loads(json.dumps(checkpoint))))
+        self.assertEqual(roles, ["domain-reviewer", "domain-expert", "domain-reviewer", "technical-expert"])
+        self.assertTrue(any(snapshot.get("domainFindings") for snapshot in snapshots))
+        self.assertEqual(drafts["T1"]["acceptance"][0]["then"], "Black is to move")

@@ -15,6 +15,11 @@ class Role:
 ROLES = {
     "domain-expert": Role(None, "Own the domain model, vocabulary, business rules and MVP ticket sequence. "
                                 "Define observable acceptance criteria and propose updates to domain knowledge."),
+    "domain-reviewer": Role(None, "Independently review the domain concept against the confirmed brief. "
+                                  "Check business rules, actors, state transitions and observable acceptance outcomes. "
+                                  "Follow the scenario from given through when to then and check who acts next. "
+                                  "Identify contradictions by ticket and criterion. Preserve confirmed product decisions. "
+                                  "Approve when there are no material factual defects or contradictions."),
     "technical-expert": Role(None, "Own technology selection, architecture, integration contracts and the DV concept. "
                                    "Plan ordered assignments and their handoffs. Propose updates to architecture knowledge. "
                                    "Use DevOps for setup and manifests. Declare environment.tools and npmManifest "
@@ -60,7 +65,7 @@ DEFAULT_SCOPES = {
 }
 CORE_REVIEWERS = {"test-reviewer", "reviewer", "accessibility-reviewer", "security-reviewer",
                   "architecture-reviewer", "product-reviewer"}
-PLANNING_ROLES = {"domain-expert", "technical-expert"}
+PLANNING_ROLES = {"domain-expert", "domain-reviewer", "technical-expert"}
 DIRECTORY_ROOTS = {"src", "tests", "design", "docs", "scripts", ".github", "gradle"}
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 

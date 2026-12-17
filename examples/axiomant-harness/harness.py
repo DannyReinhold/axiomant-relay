@@ -1153,7 +1153,7 @@ class Agent:
                 self.event(role, "tool.result", {"name": name, "toolCallId": tool_id, "result": output,
                                                  "elapsedSeconds": duration, "failed": failed})
                 self.terminal.tool_finished(label, display_name, output, duration, failed)
-                if failed and name in ("submit_domain_concept", "submit_technical_concept"):
+                if failed and name in ("submit_domain_concept", "submit_technical_concept", "submit_domain_review", "submit_domain_corrections"):
                     error_message = output["error"]
                     repeated_concept_errors = repeated_concept_errors + 1 if error_message == last_concept_error else 1
                     last_concept_error = error_message
@@ -2693,7 +2693,8 @@ def team_plan(agent, workspace, base, project, drafts, brief, execution_status=N
     proposals = checkpoint.get("tickets", {})
 
     def consult(role, context, tools, name, submit, schema):
-        last_rejected = checkpoint.get("rejection")
+        error_key = "rejection" if role == "technical-expert" else "domainRejection"
+        last_rejected = checkpoint.get(error_key)
         if last_rejected and last_rejected["role"] == role and last_rejected.get("assignment") == context.get("assignment"):
             context = {**context, "repair": last_rejected}
 
@@ -2701,11 +2702,11 @@ def team_plan(agent, workspace, base, project, drafts, brief, execution_status=N
             try:
                 result = submit(value)
             except ValueError as error:
-                checkpoint["rejection"] = {"role": role, "assignment": context.get("assignment"),
+                checkpoint[error_key] = {"role": role, "assignment": context.get("assignment"),
                                            "error": str(error), "proposal": value}
                 save()
                 raise
-            checkpoint.pop("rejection", None)
+            checkpoint.pop(error_key, None)
             save()
             return result
 
@@ -2715,7 +2716,7 @@ def team_plan(agent, workspace, base, project, drafts, brief, execution_status=N
         try:
             agent.run(role, context, tools, stop_after=name)
         except ModelError:
-            rejection = checkpoint.get("rejection")
+            rejection = checkpoint.get(error_key)
             if not rejection or rejection["role"] != role or rejection.get("assignment") != context.get("assignment"):
                 raise
             agent.run(role, {**context, "repair": {**rejection, "instruction":
@@ -2772,6 +2773,102 @@ def team_plan(agent, workspace, base, project, drafts, brief, execution_status=N
                 domain_tools, "submit_domain_concept", submit_domain, concept_schema())
         if not proposals:
             raise ModelError("The domain expert submitted no concept. The brief is saved.")
+    def review_domain():
+        domain_context = {key: {field: value for field, value in ticket.items() if field != "team"}
+                          for key, ticket in proposals.items()}
+        findings = {}
+
+        def submit_review(value):
+            issues = value.get("issues")
+            normalized = {}
+            for issue in team_sequence(issues, "issues", 20):
+                if not isinstance(issue, dict):
+                    raise ValueError("Each finding must name a ticket, criterion and defect.")
+                key = issue.get("ticket")
+                criterion = issue.get("criterion")
+                if not isinstance(key, str) or key not in proposals or not isinstance(criterion, str) or not any(
+                        ac["id"] == criterion for ac in proposals[key]["acceptance"]):
+                    raise ValueError("Use an existing ticket ID and acceptance criterion ID.")
+                target = (key, criterion)
+                if target in normalized:
+                    raise ValueError("Combine findings for the same criterion.")
+                normalized[target] = {"ticket": key, "criterion": criterion,
+                                      "finding": required_text(issue.get("finding"), "finding", 1200)}
+            findings.update(issues=list(normalized.values()))
+            if normalized:
+                checkpoint["domainFindings"] = findings["issues"]
+            else:
+                checkpoint["domainReviewed"] = True
+            return "Domain review recorded"
+
+        def list_schema(field, properties):
+            return {"type": "object", "required": [field], "additionalProperties": False,
+                    "properties": {field: {"type": "array", "items": {"type": "object",
+                        "required": list(properties), "additionalProperties": False,
+                        "properties": {name: {"type": "string", "description": description}
+                                       for name, description in properties.items()}}}}}
+
+        for attempt in range(3):
+            issues = checkpoint.get("domainFindings")
+            if not issues:
+                consult("domain-reviewer", {
+                    "productBrief": brief, "domainTickets": domain_context,
+                    "submission": "Return an empty issues list to approve. Report only material criterion defects.",
+                }, {}, "submit_domain_review", submit_review,
+                    list_schema("issues", {"ticket": "Ticket ID", "criterion": "Acceptance ID",
+                                           "finding": "Factual defect and expected correction"}))
+                if checkpoint.get("domainReviewed"):
+                    return
+                issues = checkpoint.get("domainFindings")
+                if not issues:
+                    raise ModelError("The domain review supplied no verdict. The plan is saved.")
+
+            if attempt == 2:
+                break
+
+            def submit_corrections(value):
+                corrections = value.get("corrections")
+                targets = {(item["ticket"], item["criterion"]) for item in issues}
+                replacements = {}
+                for item in team_sequence(corrections, "corrections", 20):
+                    if not isinstance(item, dict):
+                        raise ValueError("Each correction must identify a criterion.")
+                    key = team_identifier(item.get("ticket"), "ticket")
+                    criterion = team_identifier(item.get("criterion"), "criterion")
+                    target = (key, criterion)
+                    if target not in targets or target in replacements:
+                        raise ValueError("Supply exactly one correction for each requested ticket and criterion.")
+                    replacements[target] = {"id": criterion, **{
+                        field: required_text(item.get(field), field, 1000) for field in ("given", "when", "then")}}
+                if set(replacements) != targets:
+                    raise ValueError("Some requested criteria lack corrections.")
+                affected = {key for key, _ in replacements}
+                for key, ticket in proposals.items():
+                    ticket["acceptance"] = [replacements.get((key, ac["id"]), ac) for ac in ticket["acceptance"]]
+                    if any(dep in affected for dep in ticket["dependsOn"]):
+                        affected.add(key)
+                    if key in affected:
+                        ticket.pop("team", None)
+                checkpoint.pop("domainFindings")
+                # A technical rejection recorded before a domain repair may reference obsolete criteria.
+                if (checkpoint.get("rejection") or {}).get("assignment") in affected:
+                    checkpoint.pop("rejection")
+                return "Domain criteria corrected"
+
+            consult("domain-expert", {"productBrief": brief, "domainTickets": domain_context,
+                                     "findings": issues, "submission": "Correct the named criteria only."},
+                    {}, "submit_domain_corrections", submit_corrections,
+                    list_schema("corrections", {"ticket": "Ticket ID", "criterion": "Acceptance ID",
+                                               "given": "Corrected initial state", "when": "Corrected action",
+                                               "then": "Correct outcome"}))
+            if checkpoint.get("domainFindings"):
+                raise ModelError("The domain expert supplied no corrections. Findings are saved.")
+            domain_context = {key: {field: value for field, value in ticket.items() if field != "team"}
+                              for key, ticket in proposals.items()}
+        raise ModelError("The domain concept still needs review. Its latest findings are saved.")
+
+    if not checkpoint.get("domainReviewed"):
+        review_domain()
     for key, ticket in proposals.items():
         if "team" in ticket:
             continue
@@ -2807,8 +2904,18 @@ def team_plan(agent, workspace, base, project, drafts, brief, execution_status=N
                       for role, policy in TEAM_ROLES.items() if role not in TEAM_PLANNING_ROLES},
             "verificationRole": "verification is deterministic. Use commands in the approved offline image. "
                                 "Require the files the command needs. A browser readiness check must launch Chromium.",
-            "submission": "Use covers for references to the listed acceptance IDs. Put free-text completion conditions "
-                          "in done. Verification and review together must cover all acceptance criteria. "
+            "coverageExample": {
+                "id": "verify-startup", "role": "verification",
+                "task": "Run the suite that checks application startup.",
+                "done": "The startup test executed and passed.",
+                "inputs": ["startup-suite"], "requiresFiles": ["tests/startup.test.js"],
+                "command": ["node", "--test", "tests/startup.test.js"], "expected": "green",
+                "covers": [sorted(criteria)[0]],
+                "outputs": [{"id": "startup-evidence", "contract": "Passing startup test evidence"}],
+            },
+            "submission": "Put acceptance IDs in covers on the verification or review step that proves them, "
+                          "as in coverageExample. Listing IDs in task, done or on an author step alone does not count. "
+                          "Verification and review together must cover all acceptance criteria. "
                           "Declare required repository files and consume the producing artifacts.",
         }, read_tools(workspace, base), "submit_technical_concept", submit_technical, concept_schema(criteria))
         if "team" not in ticket:
