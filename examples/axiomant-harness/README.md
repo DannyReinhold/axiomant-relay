@@ -5,6 +5,41 @@ directly. The Relay Control Plane workflow DSL currently provides ordered
 model steps, while this harness also needs conversational planning, bounded
 review loops and repository tools. Separate runner integration remains open.
 
+## Team workflow
+
+New planning sessions use the team workflow. Discuss the outcome with the
+Planner. When the brief is ready, the Domain Expert creates independently
+useful tickets and the Technical Expert specifies the architecture, tooling,
+acceptance evidence and ordered assignments for each ticket. Use `/show ID`
+to inspect the concepts and `/approve ID` to approve the assignments and their
+prerequisites. Existing tickets keep their original workflow. Use
+`--workflow classic` or `--workflow direct` to draft legacy tickets.
+
+The fixed catalog includes domain and technical planning, implementation,
+testing, test and code review, DevOps, data, integration, UX, accessibility,
+security, architecture, performance, documentation, release and product
+review. Each role has a system prompt. Use `/role` to inspect model profiles
+and `/role ROLE PROFILE` to override a role. Unassigned roles use the project
+default profile. Optional project ownership notes live at
+`.axiomant/ownership/ROLE.md`.
+
+Coders and application specialists can write throughout `src`. Test authors
+can write throughout `tests`. DevOps and release roles own build manifests,
+container files, CI and scripts. Documentation roles own documentation
+directories and files such as the root README. Review roles are read-only.
+A project configuration can override activity scopes with `teamScopes`
+(keys `source`, `tests`, `infrastructure`, `documentation`, `design`) and list
+custom top-level directories in `teamDirectories`. Other configured roots
+are exact file grants. Scope changes appear at approval.
+
+Assignments consume named reports or file artifacts from preceding steps.
+A verification step must name its required repository files and evidence.
+Failing checks and reviews can send scoped feedback to their planned author,
+with a bounded retry. Checks use the approved image and run offline. Accepted
+domain and architecture knowledge is committed under `.axiomant/knowledge/`
+alongside the finished delivery. Interrupted work can resume from a saved
+assignment with `/approve ID`.
+
 ## Start an open planning session
 
 Use Python 3, Git and an OpenAI-compatible Chat Completions endpoint with tool

@@ -68,7 +68,7 @@ class ExecutionApprovalTest(unittest.TestCase):
                 self.assertEqual(json.loads(state.read_text())["executionPlans"][TICKET["id"]]["base"], base)
                 return resume["head"]
 
-            def plan(agent, workspace, base, project, history, drafts, memory, *, escalations, execution_status, ask_operator):
+            def plan(agent, workspace, base, project, history, drafts, memory, *, escalations, execution_status, ask_operator, team=False):
                 saved = json.loads(state.read_text())
                 if saved.get("failedTurn") is None:
                     drafts["NEW"] = {"id": "NEW", "owner": "pacman-game"}

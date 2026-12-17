@@ -23,6 +23,10 @@ from chat_input import ChatInput
 from model_stream import ModelError, ModelOutputLimit, Progress, RepeatedModelOutput, check_finish_reason, read_stream
 from context_budget import ContextBudget, compact_history, dump, redact_images
 from execution_plan import browser_command, criterion_checks, playwright_config, validate_bootstrap_criteria, IMAGE_REFERENCE, confirm_execution, execution_project, validate_write_path, validated_execution_plan, validate_environment
+from team_workflow import (ROLES as TEAM_ROLES, PLANNING_ROLES as TEAM_PLANNING_ROLES, role_prompt,
+                           required_text, sequence as team_sequence, identifier as team_identifier,
+                           validate_technical, scope_paths as team_scope_paths, directory_scope as team_directory_scope,
+                           within as team_within, proposal_for_team, knowledge_paths as team_knowledge_paths)
 from terminal import Terminal, clean
 from patch_format import normalize_patch
 from verification_contract import (browser_evidence, acceptance_evidence, acceptance_runner,
@@ -186,7 +190,7 @@ def npm_verifier(arguments):
 def npm_preparation_required(proposal, *, legacy_bootstrap=False):
     commands = [proposal["verificationCommand"], *proposal.get("verificationChecks", {}).values()]
     return (bool(proposal.get("environment", {}).get("npmManifest"))
-            or any(npm_verifier(command) for command in commands)
+            or any(npm_verifier(command) for command in commands if command)
             or (legacy_bootstrap and matches("package.json", proposal.get("implementation", ()))))
 
 
@@ -916,7 +920,16 @@ class Agent:
 
     @staticmethod
     def messages(role, context):
-        prompt = PROMPTS["planning"].get(role) or PROMPTS["implementation"][role]
+        if role == "planner" and isinstance(context, dict) and context.get("teamPlanning"):
+            prompt = ("Discuss the product with the operator until the objective, users and first usable outcome "
+                      "are clear. Ask about material open decisions. When the brief is mature and the operator "
+                      "wants a plan, call plan_team with a concise confirmed product brief. "
+                      "The domain and technical experts own the tickets and assignments. "
+                      "Report actual saved ticket IDs. Never claim CLI approval or execution happened in chat.")
+        elif role in TEAM_ROLES and (role not in PROMPTS["implementation"] or isinstance(context, dict) and "assignment" in context):
+            prompt = role_prompt(role)
+        else:
+            prompt = PROMPTS["planning"].get(role) or PROMPTS["implementation"][role]
         if isinstance(context, dict) and context.get("clipboardImage"):
             fields = {key: value for key, value in context.items() if key != "clipboardImage"}
             content = [{"type": "text", "text": dump(fields)},
@@ -1242,7 +1255,7 @@ def choice_response(choice, text):
     return {**choice, "answer": text}
 
 
-def plan(agent, workspace, base, project, history, drafts, memory=None, *, escalations=None, execution_status=None, ask_operator=None, clipboard_image=None):
+def plan(agent, workspace, base, project, history, drafts, memory=None, *, escalations=None, execution_status=None, ask_operator=None, clipboard_image=None, team=False):
     tools = {}
     unavailable = set()
     for name, worker in CONSULTATIONS.items():
@@ -1266,7 +1279,7 @@ def plan(agent, workspace, base, project, history, drafts, memory=None, *, escal
         owner = ticket.get("owner")
         if not isinstance(owner, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", owner):
             raise ValueError("Provide a stable owner identifier")
-        if project is not None and owner not in project["owners"]:
+        if project is not None and owner not in project.get("owners", {}):
             raise ValueError("Choose an owner declared in the project configuration")
         if not ticket.get("specification") or not ticket.get("acceptance") or not ticket.get("title"):
             raise ValueError("Include title, specification and acceptance criteria")
@@ -1281,6 +1294,13 @@ def plan(agent, workspace, base, project, history, drafts, memory=None, *, escal
         return {"draft": ticket["id"], "awaitingOperatorApproval": True}
 
     tools["draft_ticket"] = (tool("draft_ticket", "Save a ticket draft for operator approval", "ticket_json"), draft)
+    if team:
+        tools.pop("draft_ticket")
+        tools["plan_team"] = (
+            tool("plan_team", "Delegate the confirmed product brief to the domain and technical experts. "
+                 "Save validated team tickets together.", "brief"),
+            lambda brief: team_plan(agent, workspace, base, project, drafts, brief, execution_status),
+        )
     tools["read_draft"] = (
         tool("read_draft", "Read the full text of an existing draft by ID", "ticket_id"),
         lambda ticket_id: drafts[ticket_id],
@@ -1308,6 +1328,7 @@ def plan(agent, workspace, base, project, history, drafts, memory=None, *, escal
 
     def context(recent, summary):
         return {**({"clipboardImage": clipboard_image} if clipboard_image else {}),
+                **({"teamPlanning": True} if team else {}),
                 "project": project, "conversation": recent, "earlierConversationSummary": summary, "escalatedTickets": list(escalations or {}),
                 "drafts": {key: {**{field: ticket.get(field) for field in ("title", "owner", "dependsOn")},
                                   **{field: execution_status[key][field] for field in ("status", "nextStage", "lastOutcome")
@@ -1538,6 +1559,8 @@ def legacy_recovery_stage(workflow):
 
 
 def execution_kind(ticket, requested_workflow):
+    if ticket.get("kind") == "team" and "team" in ticket:
+        return "team"
     kind = ticket.get("kind", "classic")
     if kind == "bootstrap":
         return kind
@@ -2619,6 +2642,278 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
             raise ValueError(f"Unknown ticket checkpoint stage: {stage}")
 
 
+
+def team_plan(agent, workspace, base, project, drafts, brief, execution_status=None):
+    """Stage expert outputs together so an incomplete concept never replaces drafts."""
+    brief = required_text(brief, "Product brief", 10000)
+    paths = workspace.git("ls-files").splitlines()
+    knowledge = [path for path in paths if path.startswith(".axiomant/knowledge/")]
+    domain_paths = [path for path in knowledge if path.startswith(".axiomant/knowledge/domain/")]
+    architecture_paths = [path for path in knowledge if path.startswith(".axiomant/knowledge/architecture/")]
+    proposals = {}
+
+    def submit_domain(concept_json):
+        value = json.loads(concept_json)
+        if not isinstance(value, dict):
+            raise ValueError("Submit a domain concept object.")
+        incoming = {}
+        for item in team_sequence(value.get("tickets"), "tickets", 24):
+            if not isinstance(item, dict):
+                raise ValueError("Each domain ticket must be an object.")
+            key = team_identifier(item.get("id"), "ticket ID")
+            previous = drafts.get(key)
+            status = (execution_status or {}).get(key, {})
+            if key in incoming or (previous and (
+                    previous.get("kind") != "team" or status.get("status") not in ("draft", "blocked")
+                    or status.get("checkpoint") or status.get("lastOutcome"))):
+                raise ValueError(f"{key} is already in work or belongs to the legacy workflow. Use a new ID.")
+            prerequisites = team_sequence(item.get("dependsOn", []), "dependsOn")
+            if any(not isinstance(p, str) or p == key or p not in {*incoming, *drafts} for p in prerequisites):
+                raise ValueError(f"{key} must name earlier tickets as prerequisites.")
+            criteria = team_sequence(item.get("acceptance"), "acceptance", 20)
+            if not criteria:
+                raise ValueError(f"{key} needs observable acceptance criteria.")
+            normalized = []
+            for criterion in criteria:
+                if not isinstance(criterion, dict):
+                    raise ValueError("Use given, when and then acceptance criteria.")
+                normalized.append({"id": f"AC{len(normalized) + 1}",
+                                   **{field: required_text(criterion.get(field), field, 1000)
+                                      for field in ("given", "when", "then")}})
+            incoming[key] = {"id": key, "owner": "team", "kind": "team",
+                             "title": required_text(item.get("title"), "title", 200),
+                             "specification": required_text(item.get("specification"), "specification"),
+                             "userOutcome": required_text(item.get("userOutcome"), "userOutcome", 1000),
+                             "acceptance": normalized, "dependsOn": prerequisites,
+                             "domainKnowledge": required_text(item.get("knowledge"), "domain knowledge")}
+        if not incoming:
+            raise ValueError("Submit at least one deliverable ticket.")
+        proposals.update(incoming)
+        return "Domain concept recorded"
+
+    domain_tools = read_tools(workspace, base, changed_tests=domain_paths, test_paths=(".axiomant/knowledge/domain",))
+    domain_tools.pop("read_diff")
+    domain_tools["submit_domain_concept"] = (
+        tool("submit_domain_concept", "Submit JSON {tickets: [{id,title,specification,userOutcome,acceptance:"
+             "[{given,when,then}],dependsOn,knowledge}]}. Order prerequisites before consumers.", "concept_json"),
+        submit_domain,
+    )
+    agent.run("domain-expert", {"productBrief": brief, "knowledgeFiles": domain_paths,
+                               "existingTickets": {key: item["title"] for key, item in drafts.items()}},
+              domain_tools, stop_after="submit_domain_concept")
+    if not proposals:
+        raise ValueError("The domain expert submitted no concept.")
+    for key in proposals:
+        dependency_order(key, {**drafts, **proposals}, set())
+    for key, ticket in proposals.items():
+        technical = {}
+        predecessors = {dep: (proposals.get(dep) or drafts[dep]).get("team") for dep in ticket["dependsOn"]}
+        available = set(paths)
+        for concept in predecessors.values():
+            if concept:
+                available.update(item["path"] for stage in concept["steps"]
+                                 for item in stage["outputs"] if "path" in item)
+
+        def submit_technical(concept_json):
+            technical.update(validate_technical(json.loads(concept_json), project, available,
+                                                {criterion["id"] for criterion in ticket["acceptance"]}))
+            return "Technical concept and assignments validated"
+
+        technical_tools = read_tools(workspace, base)
+        technical_tools["submit_technical_concept"] = (
+            tool("submit_technical_concept", "Submit JSON {architecture, knowledge, image, environment, steps: "
+                 "[{id,role,task,done,inputs:[artifact IDs],outputs:[{id,contract,path?}],reviews?,"
+                 "command?,requiresFiles?,expected?,onFailure?,criteria?,covers?}]}. Assign each acceptance ID in covers on a verification or review step. File artifacts are interfaces or delivery boundaries. "
+                 "Verification steps state all required repository files and consume their producer artifacts. "
+                 "A green command must exit 0 only after establishing its evidence. For an expected-red test "
+             "run set expected to red. Give verification an onFailure author when a writer can act on its evidence.", "concept_json"),
+            submit_technical,
+        )
+        agent.run("technical-expert", {
+            "domainAssignment": {field: ticket[field] for field in ("title", "specification", "acceptance", "userOutcome")},
+            "knowledgeFiles": architecture_paths, "prerequisiteConcepts": predecessors,
+            "roles": {role: {"responsibility": policy.mission, "writes": team_scope_paths(role, project)}
+                      for role, policy in TEAM_ROLES.items() if role not in TEAM_PLANNING_ROLES},
+            "verificationRole": "verification is deterministic. Use commands in the approved offline image. "
+                                "Require the files the command needs. A browser readiness check must launch Chromium.",
+        }, technical_tools, stop_after="submit_technical_concept")
+        if not technical:
+            raise ValueError(f"The technical expert submitted no concept for {key}.")
+        ticket["team"] = technical
+    drafts.update(proposals)
+    return {"drafts": list(proposals), "awaitingOperatorApproval": True}
+
+
+def team_implementation(agent, workspace, initial, project, ticket, *, resume=None, save_checkpoint=None):
+    concept = ticket["team"]
+    scopes = project.get("teamScopeConfig")
+    steps = concept["steps"]
+    by_id = {step["id"]: index for index, step in enumerate(steps)}
+    state = resume or {"stage": "team-execution", "head": initial, "stepIndex": 0,
+                       "artifacts": {}, "stepBases": {}, "reviewAttempts": {}}
+    head = state["head"]
+    workspace.git("reset", "--hard", head)
+
+    def save(**fields):
+        state.update(fields)
+        if save_checkpoint:
+            save_checkpoint(state.copy())
+
+    def commit(label, allowed):
+        workspace.gate(head, allowed, ())
+        if any(workspace.changes(head)):
+            workspace.git("-c", "user.name=Relay Harness", "-c", "user.email=harness@localhost",
+                          "-c", "core.hooksPath=/dev/null", "commit", "-m", f"{ticket['id']}: {label}")
+            return workspace.git("rev-parse", "HEAD").strip()
+        return head
+
+    while state["stepIndex"] < len(steps):
+        index = state["stepIndex"]
+        step = steps[index]
+        key, role = step["id"], step["role"]
+        agent.terminal.status("Assignment", f"{key} · {role}")
+        artifacts = state["artifacts"]
+        bases = {**state["stepBases"], key: state["stepBases"].get(key, head)}
+        save(stage="team-execution", stepBases=bases, assignment=key)
+        if role == "verification":
+            for path in step["requiresFiles"]:
+                if not workspace.git("ls-files", "--", f":(literal){path}").strip():
+                    raise PlannerEscalation(f"{key} is missing the required artifact {path}.")
+            checker = Workspace(workspace.path, workspace.image, step["command"], environment=workspace.environment)
+            checker.project_npm_download = workspace.project_npm_download
+            checker.allow_npm_download = workspace.allow_npm_download
+            checker.needs_npm = checker.needs_npm or workspace.needs_npm
+            started = time.monotonic()
+            try:
+                checker.preflight()
+                result = checker.verify()
+            except VerificationEnvironmentError as error:
+                if (not workspace.project_npm_download and checker.needs_npm
+                        and "ENOTCACHED" in str(error)):
+                    choice = npm_download_choice(str(error))
+                    save(stage="operator-decision", operatorDecision=choice, operatorResponse=None,
+                         recoveryStage="team-execution",
+                         escalation={"source": "verification-environment", "findings": str(error)})
+                    raise PlannerEscalation(choice["question"]) from error
+                save(stage="verification-blocked", recoveryStage="team-execution",
+                     escalation={"source": "verification-environment", "findings": str(error)})
+                raise PlannerEscalation(str(error)) from error
+            submission = {"summary": result["log"][-6000:]}
+            expected_red = step.get("expected") == "red"
+            observed = result["exitCode"] != 0 and not result.get("timedOut")
+            if expected_red:
+                measure = browser_evidence if acceptance_runner(step["command"]) == "playwright" else acceptance_evidence
+                observed = observed and measure(result["log"]) > 0
+            else:
+                observed = result["exitCode"] == 0
+            agent.event("verification", "build.completed",
+                        {"ticket": ticket["id"], "stage": key, **result, "passed": observed,
+                         "expected": step.get("expected", "green"),
+                         "elapsedSeconds": round(time.monotonic() - started, 3)})
+            if not observed:
+                author = step.get("onFailure")
+                if not author:
+                    raise PlannerEscalation(f"{key} failed. {submission['summary']}")
+                submission.update(decision="changes", author=author)
+        else:
+            paths = team_scope_paths(role, scopes)
+            allowed = [path if team_directory_scope(path, scopes) else ExactWritePath(path) for path in paths]
+            review_author = step.get("reviews")
+            comparison = bases.get(review_author, head)
+            changed = list(filter(None, workspace.changes(comparison)))
+            if role == "test-reviewer":
+                test_roots = team_scope_paths("test-engineer", scopes)
+                changed = [path for path in changed if team_within(path, test_roots, scopes)]
+                tools = read_tools(workspace, comparison, changed_tests=changed, test_paths=test_roots)
+            else:
+                tools = read_tools(workspace, comparison)
+            if allowed:
+                tools["apply_patch"] = (
+                    tool("apply_patch", "Apply a patch within your assigned project scope.", "patch"),
+                    lambda patch: workspace.apply(patch, head, allowed, ()),
+                )
+                tools["edit_text"] = (
+                    tool("edit_text", "Replace exact text within your assigned project scope.", "path", "old_text", "new_text"),
+                    lambda path, old_text, new_text: workspace.edit_text(path, old_text, new_text, head, allowed, ()),
+                )
+            submission = {}
+
+            def submit(summary, artifacts_json=None):
+                report = required_text(summary, "Handoff")
+                values = json.loads(artifacts_json) if artifacts_json is not None else {}
+                names = {item["id"] for item in step["outputs"] if "path" not in item}
+                if not isinstance(values, dict) or set(values) - names:
+                    raise ValueError("Only declared report artifact IDs are accepted.")
+                if len(names) > 1 and set(values) != names:
+                    raise ValueError("Supply the contents of every declared report artifact.")
+                submission.update(summary=report, reports={
+                    name: required_text(value, name) for name, value in values.items()})
+
+            def verdict(decision, findings):
+                if decision not in ("approve", "changes"):
+                    raise ValueError("Choose approve or changes.")
+                submit(findings)
+                submission.update(decision=decision, author=review_author)
+
+            if review_author:
+                final_tool = "submit_verdict"
+                tools[final_tool] = (tool(final_tool, "Submit approve or changes with evidence.", "decision", "findings"),
+                                     verdict)
+            else:
+                final_tool = "submit_work"
+                definition = tool(final_tool, "Deliver assigned files and reports. Supply report contents in "
+                                  "artifacts_json keyed by the declared IDs when delivering multiple reports.",
+                                  "summary", "artifacts_json")
+                definition["function"]["parameters"]["required"] = ["summary"]
+                tools[final_tool] = (definition, submit)
+            ownership = f".axiomant/ownership/{role}.md"
+            ownership_notes = (workspace.git("show", f":{ownership}")[:8000]
+                               if workspace.git("ls-files", "--", f":(literal){ownership}").strip() else "")
+            context = {"assignment": key, "task": step["task"], "done": step["done"], "expects": step["outputs"],
+                       "inputs": [artifacts[item] for item in step["inputs"]], "writeScope": paths,
+                       "acceptance": [criterion for criterion in ticket["acceptance"]
+                                      if criterion["id"] in {*step.get("criteria", ()), *step.get("covers", ())}],
+                       "ownership": ownership_notes, "feedback": state.get("feedback", {}).get(key)}
+            try:
+                agent.run(role, context, tools, stop_after=final_tool)
+            except (ModelError, KeyboardInterrupt):
+                if allowed:
+                    save(head=commit(f"saved {key}", allowed))
+                raise
+            if not submission:
+                raise PlannerEscalation(f"{key} supplied no handoff.")
+            for item in step["outputs"]:
+                path = item.get("path")
+                if path and not workspace.git("ls-files", "--", f":(literal){path}").strip():
+                    save(head=commit(f"saved {key}", allowed))
+                    raise PlannerEscalation(f"{key} did not deliver {path}. Resume to finish the assignment.")
+            if allowed:
+                head = commit(key, allowed)
+        if submission.get("decision") == "changes":
+            author = submission["author"]
+            attempts = {**state["reviewAttempts"], key: state["reviewAttempts"].get(key, 0) + 1}
+            if attempts[key] > 2:
+                raise PlannerEscalation(f"{key} exhausted its repairs. {submission['summary']}")
+            destination = by_id[author]
+            head = next(item["commit"] for item in artifacts.values() if item["producer"] == author)
+            workspace.git("reset", "--hard", head)
+            save(head=head, stepIndex=destination, reviewAttempts=attempts,
+                 stepBases={name: commit for name, commit in bases.items() if by_id[name] <= destination},
+                 artifacts={name: item for name, item in artifacts.items() if by_id[item["producer"]] < destination},
+                 feedback={**state.get("feedback", {}), author: submission["summary"]})
+            continue
+        save(head=head, stepIndex=index + 1,
+             artifacts={**artifacts, **{item["id"]: {**item, "commit": head, "summary":
+                 submission.get("reports", {}).get(item["id"], submission["summary"])} for item in step["outputs"]}})
+    paths = team_knowledge_paths(ticket["id"])
+    delivered = "\n".join(f"- {name}: {item['summary'][:1000]}" for name, item in state["artifacts"].items())
+    for path, content in zip(paths, (ticket["domainKnowledge"], concept["knowledge"])):
+        workspace.edit_text(path, "", f"# {ticket['title']}\n\n{content}\n\n## Delivery evidence\n\n{delivered}\n",
+                            head, [ExactWritePath(item) for item in paths], ())
+    head = commit("project knowledge", [ExactWritePath(path) for path in paths])
+    agent.event("harness", "workflow.completed", {"ticket": ticket["id"], "workflow": "team", "commit": head})
+    return head
+
 def current_repository(directory):
     git = ["git", "-C", str(directory)]
     try:
@@ -2695,8 +2990,8 @@ def main():
     parser.add_argument("--image", help="trusted image containing the configured verification tools")
     parser.add_argument("--out", type=Path, help="session directory (default: axiomant-harness in the Git directory)")
     parser.add_argument("--ticket", type=Path, help="run one already approved ticket without chat")
-    parser.add_argument("--workflow", choices=("classic", "direct"), default="classic",
-                        help="direct runs one Coder with a verification gate; classic includes test-first and reviews")
+    parser.add_argument("--workflow", choices=("team", "classic", "direct"), default=None,
+                        help="team is the default for new drafts; classic and direct select the legacy planners")
     parser.add_argument("--local", action="store_true", help="use a 600-second model timeout for local inference")
     parser.add_argument("--model-timeout", type=int, help="override the model socket timeout in seconds")
     parser.add_argument("--no-stream", action="store_true", help="use JSON responses with endpoints without SSE support")
@@ -2758,9 +3053,13 @@ def main():
 
 
 def run_project(args, repository, parser):
+    team_planning = args.workflow in (None, "team")
+    if team_planning:
+        # Keep legacy checkpoint identities and execution options compatible.
+        args = argparse.Namespace(**{**vars(args), "workflow": "classic"})
     project = json.loads(args.project.read_text(encoding="utf-8")) if args.project else None
-    if args.project and (not isinstance(project, dict) or not isinstance(project.get("owners"), dict)
-                         or not project["owners"]):
+    if args.project and (not isinstance(project, dict) or (
+            not team_planning and not project.get("owners"))):
         parser.error("--project requires an object with a nonempty owners map")
     verification = project.get("verificationCommand", LEGACY_VERIFICATION) if project else []
     if project and (not isinstance(verification, list) or not verification
@@ -2782,7 +3081,7 @@ def run_project(args, repository, parser):
     defaults = settings.setdefault("defaults", {})
     profiles = settings.setdefault("profiles", {})
     role_profiles = settings.setdefault("roles", {})
-    roles = {*PROMPTS["planning"], *PROMPTS["implementation"], "planner-compaction"}
+    roles = {*PROMPTS["planning"], *PROMPTS["implementation"], *TEAM_ROLES, "planner-compaction"}
     timeout = args.model_timeout or (600 if args.local else 180)
     reasoning_budget = args.reasoning_budget
     if reasoning_budget is None and args.local:
@@ -3003,7 +3302,7 @@ def run_project(args, repository, parser):
 
         def verification_prerequisites(proposal, predecessor_plans=()):
             commands = [proposal["verificationCommand"], *proposal.get("verificationChecks", {}).values()]
-            rows = [("Executables", ", ".join(dict.fromkeys([*(command[0] for command in commands), *proposal.get("environment", {}).get("tools", [])])) + " (checked at startup)")]
+            rows = [("Executables", ", ".join(dict.fromkeys([*(command[0] for command in commands if command), *proposal.get("environment", {}).get("tools", [])])) + " (checked at startup)")]
             if npm_preparation_required(proposal):
                 manifest = workspace.git("ls-tree", "--name-only", base, "--", "package.json").strip()
                 if manifest:
@@ -3050,6 +3349,29 @@ def run_project(args, repository, parser):
         def select_execution(ticket, *, reuse_approved=False, prepare_only=False, predecessor_plans=None):
             key = ticket["id"]
             cached = execution_plans.get(key)
+            if ticket.get("kind") == "team":
+                proposal = proposal_for_team(ticket, project, args.image)
+                if prepare_only or reuse_approved or (
+                        cached and cached.get("ticket") == ticket and cached.get("settings") == proposal):
+                    return proposal
+                agent.terminal.sections(f"Team execution proposal · {key}", [
+                    ("Assignments", [(item["id"], f"{item['role']} · {agent.model_for(item['role']) if item['role'] != 'verification' else 'local check'} · "
+                                      f"writes {', '.join(item['writes']) or 'none'} · "
+                                      f"delivers {', '.join(item['outputs'])}")
+                                     for item in proposal["assignments"]]),
+                    ("Verification", [("Image", proposal["image"] or "No verifier"),
+                                      ("Primary", json.dumps(proposal["verificationCommand"])),
+                                      *[(name, json.dumps(cmd)) for name, cmd in proposal["verificationChecks"].items()],
+                                      ("Network", "Offline checks")]),
+                    ("Prerequisites", verification_prerequisites(proposal, predecessor_plans or [])),
+                    ("Project knowledge", [("Updates", ", ".join(team_knowledge_paths(key)))]),
+                ], accent="yellow")
+                if not confirm_with_prerequisites(clean(key), [proposal]):
+                    return None
+                execution_plans[key] = {"ticket": ticket, "base": base, "settings": proposal, "workflow": args.workflow}
+                save_state()
+                agent.event("harness", "execution.approved", {"ticket": key, "base": base, **proposal})
+                return proposal
             predecessor_settings = {item["ticket"]["id"]: item["execution"] for item in predecessor_plans or []}
             browser_commands = []
             for predecessor in dependency_order(key, drafts, set())[:-1]:
@@ -3191,9 +3513,9 @@ def run_project(args, repository, parser):
                         f"Ticket {key} has saved work. Resolve its checkpoint before running this dependency chain."
                     )
                 predecessors = []
-                if project is None:
+                if project is None or ticket.get("kind") == "team":
                     predecessors = [{"ticket": drafts[dependency], "execution": proposals[dependency]}
-                                    for dependency in dependency_order(key, drafts, approved)[:-1]]
+                                    for dependency in dependency_order(key, drafts, approved)[:-1] if dependency in proposals]
                     try:
                         proposal = select_execution(ticket, prepare_only=True, predecessor_plans=predecessors)
                     except (ValueError, RuntimeError) as error:
@@ -3209,6 +3531,8 @@ def run_project(args, repository, parser):
                                 "image": args.image, "verificationCommand": verification}
                 approval_plans.append(proposal)
                 rows.append((key, [
+                    *[(item["id"], f"{item['role']} · {', '.join(item['writes']) or 'read-only'}")
+                      for item in proposal.get("assignments", [])],
                     ("Title", ticket.get("title", key)),
                     ("Workflow", execution_kind(ticket, args.workflow)),
                     *((criterion, f"{value['gate']}: {value['evidence']}")
@@ -3254,7 +3578,8 @@ def run_project(args, repository, parser):
                 raise PlannerEscalation(pending_escalations()[ticket["id"]]["findings"])
             current_project = project
             current_workspace = workspace
-            if project is None:
+            team_ticket = ticket.get("kind") == "team"
+            if project is None or team_ticket:
                 proposal = chain_proposal
                 if proposal is None:
                     proposal = select_execution(ticket, reuse_approved=scope_confirmed)
@@ -3267,6 +3592,9 @@ def run_project(args, repository, parser):
                 if proposal is None:
                     return
                 current_project = execution_project(ticket, proposal)
+                if team_ticket:
+                    current_project["teamScopeConfig"] = {field: project[field] for field in ("teamScopes", "teamDirectories")
+                                                         if project and field in project}
                 current_workspace = Workspace(path, proposal["image"], proposal["verificationCommand"],
                                               proposal.get("verificationChecks"), proposal.get("setupPaths"),
                                               proposal.get("environment"))
@@ -3348,8 +3676,12 @@ def run_project(args, repository, parser):
                     return workflow_checkpoints.get(key, {}).get("workflow", {}).get("stage")
 
                 with agent.measure_ticket(key, execution_kind(ticket, args.workflow), resume, current_stage):
-                    commit = implementation(agent, current_workspace, base, current_project, ticket,
-                                            resume=resume, save_checkpoint=save_checkpoint, **workflow_options)
+                    if team_ticket:
+                        commit = team_implementation(agent, current_workspace, base, current_project, ticket,
+                                                     resume=resume, save_checkpoint=save_checkpoint)
+                    else:
+                        commit = implementation(agent, current_workspace, base, current_project, ticket,
+                                                resume=resume, save_checkpoint=save_checkpoint, **workflow_options)
             except VerificationEnvironmentError as error:
                 if resume and resume["stage"] == "verification-blocked":
                     raise PlannerEscalation(str(error)) from error
@@ -3865,7 +4197,7 @@ def run_project(args, repository, parser):
             try:
                 answer = plan(agent, workspace, base, project, [*history, operator], drafts, memory,
                               escalations=pending_escalations(), execution_status=ticket_execution_status(),
-                              ask_operator=request_planning_choice,
+                              ask_operator=request_planning_choice, team=team_planning,
                               **({"clipboard_image": chat.image} if chat.image else {}))
             except KeyboardInterrupt:
                 failed_turn = line
