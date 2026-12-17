@@ -56,6 +56,7 @@ class ChatInput:
     def __init__(self, *, model_name=None):
         self.model_name = model_name
         self.editor = None
+        self.confirmation_editor = None
         self.image = None
         self.image_status = ""
         if PromptSession is not None and sys.stdin.isatty() and sys.stdout.isatty():
@@ -78,6 +79,14 @@ class ChatInput:
         model = f"Model: {clean(self.model_name())}  |  " if self.model_name else ""
         return (model + "Enter: send  |  Shift+Enter or Ctrl+J: newline  |  Ctrl+G: paste image"
                 + (f"  |  {self.image_status}" if self.image_status else ""))
+
+    def read_confirmation(self, prompt):
+        if self.editor is None:
+            return input(prompt)
+        if self.confirmation_editor is None:
+            # Reuse the terminal input backend, with separate single-line editing and history.
+            self.confirmation_editor = PromptSession(input=self.editor.input, output=self.editor.output)
+        return self.confirmation_editor.prompt(prompt)
 
     def read(self):
         if self.editor is not None:

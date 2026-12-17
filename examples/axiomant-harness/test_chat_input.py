@@ -68,3 +68,21 @@ class ChatInputTest(unittest.TestCase):
                                         input=pipe, output=DummyOutput())
                 pipe.send_bytes(b"first" + newline + b"second\r")
                 self.assertEqual(session.prompt(), "first\nsecond")
+
+    @unittest.skipIf(PromptSession is None, "optional prompt-toolkit is not installed")
+    def test_chat_and_confirmation_share_terminal_input(self):
+        from execution_plan import confirm_execution
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+
+        for reply, confirmed in (("\r", True), ("y\r", True), ("n\r", False)):
+            with self.subTest(reply=reply), create_pipe_input() as pipe:
+                chat = ChatInput()
+                chat.editor = PromptSession(input=pipe, output=DummyOutput(), multiline=True,
+                                            key_bindings=prompt_bindings())
+                pipe.send_text("/approve T1\r")
+                self.assertEqual(chat.read(), "/approve T1")
+                pipe.send_text(reply)
+                self.assertEqual(confirm_execution("T1", read_line=chat.read_confirmation), confirmed)
+                pipe.send_text("/tickets\r")
+                self.assertEqual(chat.read(), "/tickets")

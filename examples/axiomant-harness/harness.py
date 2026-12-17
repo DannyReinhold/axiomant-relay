@@ -3690,16 +3690,21 @@ def run_project(args, repository, parser):
                 rows.append(("Browser", "Chromium and matching Playwright runner required"))
             return rows
 
+        chat = ChatInput(model_name=lambda: agent.model_for("planner") or "not configured")
+
+        def confirm_in_terminal(label, *, allow_npm=None):
+            return confirm_execution(label, allow_npm=allow_npm, read_line=chat.read_confirmation)
+
         def confirm_with_prerequisites(label, proposals):
             if not any(npm_preparation_required(proposal) for proposal in proposals) or (
                 settings.get("permissions", {}).get("npm-download") in ("allow", "ask")
             ):
-                return confirm_execution(label)
+                return confirm_in_terminal(label)
 
             implicit_npm = any(npm_preparation_required(proposal) and
                                not proposal.get("environment", {}).get("npmManifest") for proposal in proposals)
             if not implicit_npm:
-                return confirm_execution(label + " with dependency preparation from the declared npm manifest")
+                return confirm_in_terminal(label + " with dependency preparation from the declared npm manifest")
 
             def allow_npm():
                 settings.setdefault("permissions", {})["npm-download"] = "allow"
@@ -3709,7 +3714,7 @@ def run_project(args, repository, parser):
             agent.terminal.status("npm downloads",
                 "The grant applies to dependency preparation in this project. Tests run offline. "
                 "Use /permissions npm-download ask to keep separate approvals for cache misses.")
-            return confirm_execution(label, allow_npm=allow_npm)
+            return confirm_in_terminal(label, allow_npm=allow_npm)
 
         def select_execution(ticket, *, reuse_approved=False, prepare_only=False, predecessor_plans=None):
             key = ticket["id"]
@@ -3733,6 +3738,7 @@ def run_project(args, repository, parser):
                 ], accent="yellow")
                 if not confirm_with_prerequisites(clean(key), [proposal]):
                     return None
+                agent.terminal.status("Execution", f"Confirmed {key}. Starting assignments.")
                 execution_plans[key] = {"ticket": ticket, "base": base, "settings": proposal, "workflow": args.workflow}
                 save_state()
                 agent.event("harness", "execution.approved", {"ticket": key, "base": base, **proposal})
@@ -4086,7 +4092,7 @@ def run_project(args, repository, parser):
                     return
                 if project is not None:
                     validate_additional_write_path(filename, ticket["owner"], project["owners"], permitted)
-                if confirm_execution(clean(f"allow {key} to write {filename} on its next run")):
+                if confirm_in_terminal(clean(f"allow {key} to write {filename} on its next run")):
                     ticket_files[key] = [*permitted, filename]
                     save_settings()
                     agent.event("harness", "execution.path_preapproved", {"ticket": key, "path": filename})
@@ -4111,7 +4117,7 @@ def run_project(args, repository, parser):
                     ("Escalation", [("Reason", escalation["findings"] if verification_blocked else
                                              escalation.get("operatorQuestion", escalation["findings"]))]),
                 ], accent="yellow")
-                if not confirm_execution(clean(f"{key} with write access to {filename}")):
+                if not confirm_in_terminal(clean(f"{key} with write access to {filename}")):
                     agent.terminal.status("Path approval declined", "The checkpoint is still paused.", style="yellow")
                     return
 
@@ -4234,7 +4240,6 @@ def run_project(args, repository, parser):
             print("Open project. Describe what you want to build. /approve proposes execution settings for confirmation.")
         else:
             print(f"Project: {args.project}. Allowed owners: {', '.join(project['owners'])}")
-        chat = ChatInput(model_name=lambda: agent.model_for("planner") or "not configured")
         mode = "Enter sends. Shift+Enter (if supported) or Ctrl+J adds a line." if chat.editor else "Enter sends; /compose opens multiline input."
         print(f"{mode} /help lists local commands.", flush=True)
         print("Ctrl+C cancels the current operation. /quit exits. Session state is saved in state.json.")
@@ -4447,7 +4452,7 @@ def run_project(args, repository, parser):
                             if action == "/restart" and key in workflow_checkpoints:
                                 saved = workflow_checkpoints[key]
                                 try:
-                                    answer = input(
+                                    answer = chat.read_confirmation(
                                         f"Start {key} again from {base[:12]} and discard saved progress? [y/N] "
                                     )
                                 except EOFError:
