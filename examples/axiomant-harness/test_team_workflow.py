@@ -309,3 +309,49 @@ class TeamWorkflowTest(unittest.TestCase):
                                  "technical-expert", "technical-expert"])
         self.assertEqual(drafts["T1"]["acceptance"][-1]["id"], "AC2")
         self.assertEqual(drafts["T2"]["acceptance"], downstream["acceptance"])
+
+    def test_module_artifacts_cover_child_files_only_after_handoff(self):
+        concept = json.loads(json.dumps(CONCEPT))
+        artifact = concept["steps"][3]["outputs"][0]
+        artifact.update(path="src/chess", pathKind="directory")
+        gate = concept["steps"][4]
+        gate["requiresFiles"][-1] = "src/chess/piece.js"
+        expected = validate_technical(concept, criteria={"AC1"})
+        self.assertEqual(expected["steps"][3]["outputs"][0]["pathKind"], "directory")
+        artifact.pop("pathKind")
+        migrated = validate_technical(concept, criteria={"AC1"})
+        self.assertEqual(migrated["steps"][3]["outputs"][0]["pathKind"], "directory")
+        artifact["pathKind"] = "file"
+        with self.assertRaisesRegex(ValueError, "needs src/chess/piece.js"):
+            validate_technical(concept, criteria={"AC1"})
+        artifact["pathKind"] = "directory"
+        gate["requiresFiles"][-1] = "src/chess-other/piece.js"
+        with self.assertRaisesRegex(ValueError, "needs src/chess-other/piece.js"):
+            validate_technical(concept, criteria={"AC1"})
+        gate["requiresFiles"][-1] = "src/chess/piece.js"
+        gate["inputs"].remove("board")
+        gate.pop("onFailure")
+        with self.assertRaisesRegex(ValueError, "needs src/chess/piece.js"):
+            validate_technical(concept, criteria={"AC1"})
+
+    def test_runtime_distinguishes_tracked_module_from_exact_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = harness.current_repository(Path(directory).resolve())
+            workspace = harness.Workspace(repo, None, [])
+            (repo / "src/chess").mkdir(parents=True)
+            (repo / "src/chess/piece.js").write_text("export {};\n")
+            self.assertFalse(harness.tracked_artifact(workspace, "src/chess", path_kind="directory"))
+            workspace.git("add", "src/chess/piece.js")
+            self.assertTrue(harness.tracked_artifact(workspace, "src/chess", path_kind="directory"))
+            self.assertFalse(harness.tracked_artifact(workspace, "src/chess"))
+            self.assertFalse(harness.tracked_artifact(workspace, "src/chess/board.js"))
+            self.assertTrue(harness.tracked_artifact(workspace, "src/chess/piece.js"))
+
+    def test_explicit_review_author_connects_its_single_artifact(self):
+        concept = json.loads(json.dumps(CONCEPT))
+        concept["steps"][-1]["inputs"] = ["gateEvidence"]
+        plan = validate_technical(concept, criteria={"AC1"})
+        self.assertEqual(plan["steps"][-1]["inputs"], ["gateEvidence", "board"])
+        concept["steps"][3]["outputs"].append(output("second", "A different result"))
+        with self.assertRaisesRegex(ValueError, "Available artifacts: board, second"):
+            validate_technical(concept, criteria={"AC1"})

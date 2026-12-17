@@ -2934,13 +2934,19 @@ def team_plan(agent, workspace, base, project, drafts, brief, execution_status=N
         criteria = {criterion["id"] for criterion in ticket["acceptance"]}
         predecessors = {dep: (proposals.get(dep) or drafts[dep]).get("team") for dep in ticket["dependsOn"]}
         available = set(paths)
+        directories = set()
         for concept in predecessors.values():
             if concept:
-                available.update(item["path"] for stage in concept["steps"]
-                                 for item in stage["outputs"] if "path" in item)
+                for stage in concept["steps"]:
+                    for item in stage["outputs"]:
+                        if item.get("pathKind") == "directory":
+                            directories.add(item["path"])
+                        elif "path" in item:
+                            available.add(item["path"])
 
         def submit_technical(value):
-            ticket["team"] = validate_technical(value, project, available, criteria)
+            ticket["team"] = validate_technical(value, project, available, criteria,
+                                                existing_directories=directories)
             return "Technical concept and assignments validated"
 
         rejected = checkpoint.get("rejection", {})
@@ -2975,7 +2981,8 @@ def team_plan(agent, workspace, base, project, drafts, brief, execution_status=N
             "submission": "Put acceptance IDs in covers on the verification or review step that proves them, "
                           "as in coverageExample. Listing IDs in task, done or on an author step alone does not count. "
                           "Verification and review together must cover all acceptance criteria. "
-                          "Declare required repository files and consume the producing artifacts.",
+                          "Declare required repository files and consume the producing artifacts. Use pathKind directory "
+                          "for module trees. List concrete required files only when the check depends on those paths.",
         }, read_tools(workspace, base), "submit_technical_concept", submit_technical, concept_schema(criteria))
         if "team" not in ticket:
             raise ModelError(f"No technical concept for {key}. Earlier planning is saved.")
@@ -2983,6 +2990,13 @@ def team_plan(agent, workspace, base, project, drafts, brief, execution_status=N
     checkpoint.clear()
     save()
     return {"drafts": list(proposals), "awaitingOperatorApproval": True}
+
+
+def tracked_artifact(workspace, path, *, path_kind="file"):
+    tracked = workspace.git("ls-files", "-z", "--", f":(literal){path}").split("\0")
+    if path_kind == "directory":
+        return any(entry.startswith(path + "/") for entry in tracked)
+    return path in tracked
 
 
 def team_implementation(agent, workspace, initial, project, ticket, *, resume=None, save_checkpoint=None):
@@ -3018,8 +3032,8 @@ def team_implementation(agent, workspace, initial, project, ticket, *, resume=No
         save(stage="team-execution", stepBases=bases, assignment=key)
         if role == "verification":
             for path in step["requiresFiles"]:
-                if not workspace.git("ls-files", "--", f":(literal){path}").strip():
-                    raise PlannerEscalation(f"{key} is missing the required artifact {path}.")
+                if not tracked_artifact(workspace, path):
+                    raise PlannerEscalation(f"{key} is missing the required file {path}.")
             checker = Workspace(workspace.path, workspace.image, step["command"], environment=workspace.environment)
             checker.project_npm_download = workspace.project_npm_download
             checker.allow_npm_download = workspace.allow_npm_download
@@ -3130,7 +3144,7 @@ def team_implementation(agent, workspace, initial, project, ticket, *, resume=No
                 raise PlannerEscalation(f"{key} supplied no handoff.")
             for item in step["outputs"]:
                 path = item.get("path")
-                if path and not workspace.git("ls-files", "--", f":(literal){path}").strip():
+                if path and not tracked_artifact(workspace, path, path_kind=item.get("pathKind", "file")):
                     save(head=commit(f"saved {key}", allowed))
                     raise PlannerEscalation(f"{key} did not deliver {path}. Resume to finish the assignment.")
             if allowed:

@@ -145,7 +145,10 @@ def concept_schema(criteria=None):
                      ("id", "title", "specification", "userOutcome", "acceptance", "knowledge"))
         return obj({"tickets": array(ticket)}, ("tickets",))
 
-    artifact = obj({"id": string(), "contract": string(), "path": string()}, ("id", "contract"))
+    artifact = obj({"id": string(), "contract": string(),
+                    "path": string("Repository-relative path. Omit for a report."),
+                    "pathKind": {**string("file for one file, directory for a module tree."), "enum": ["file", "directory"]}},
+                   ("id", "contract"))
     step = obj({
         "id": string(), "role": {**string(), "enum": sorted(set(ROLES) - PLANNING_ROLES | {"verification"})},
         "task": string(), "done": string("Free-text completion conditions."),
@@ -184,7 +187,8 @@ def inferred_test_coverage(steps, missing):
     return {criterion: next(iter(targets)) for criterion, targets in candidates.items() if len(targets) == 1}
 
 
-def validate_technical(value, project=None, existing=(), criteria=()):
+def validate_technical(value, project=None, existing=(), criteria=(), *, existing_directories=()):
+    existing_directories = tuple(existing_directories)
     if not isinstance(value, dict):
         raise ValueError("Submit a technical concept object.")
     architecture = required_text(value.get("architecture"), "architecture")
@@ -198,6 +202,7 @@ def validate_technical(value, project=None, existing=(), criteria=()):
     existing = set(existing)
     covered = set()
     owners = {}
+    required_paths = set()
     for raw in sequence(value.get("steps"), "steps"):
         if not isinstance(raw, dict):
             raise ValueError("Each step must be an object.")
@@ -232,11 +237,27 @@ def validate_technical(value, project=None, existing=(), criteria=()):
                 raise ValueError("A verification step needs a Docker image.")
             step["command"] = validate_command(raw.get("command"))
             required = sequence(raw.get("requiresFiles", []), f"{key}.requiresFiles")
-            produced = {outputs[item]["path"] for item in inputs if "path" in outputs[item]}
+            produced = [outputs[item] for item in inputs if "path" in outputs[item]]
             for path in required:
                 validate_write_path(path)
-                if path not in existing and path not in produced:
-                    raise ValueError(f"{key} needs {path} before it runs. Declare and consume its producer's artifact.")
+                if path in existing or any(path.startswith(root + "/") for root in existing_directories):
+                    continue
+                if any((artifact["path"] == path and artifact.get("pathKind") != "directory")
+                       or (artifact.get("pathKind") == "directory" and path.startswith(artifact["path"] + "/"))
+                       for artifact in produced):
+                    continue
+                # Migrate saved untyped outputs when a consumer explicitly needs a child file.
+                parent = next((artifact for artifact in produced if "pathKind" not in artifact
+                               and artifact["path"] not in required_paths and artifact["path"] not in required
+                               and path.startswith(artifact["path"] + "/")
+                               and any(directory_scope(root, project) and
+                                       (artifact["path"] == root or artifact["path"].startswith(root + "/"))
+                                       for root in scope_paths(seen[artifact["producer"]], project))), None)
+                if parent is not None:
+                    parent["pathKind"] = "directory"
+                    continue
+                raise ValueError(f"{key} needs {path} before it runs. Consume its producer's file or directory artifact.")
+            required_paths.update(required)
             step["requiresFiles"] = required
             expected = raw.get("expected", "green")
             if expected not in ("green", "red") or (expected == "red" and not acceptance_runner(step["command"])):
@@ -255,8 +276,12 @@ def validate_technical(value, project=None, existing=(), criteria=()):
                 raise ValueError(f"{key}.reviews must name an earlier author step.")
             if role == "test-reviewer" and seen[author] not in ("test-engineer", "performance-engineer"):
                 raise ValueError("Test Reviewer must review a test author.")
-            if not any(outputs[item]["producer"] == author for item in inputs):
-                raise ValueError(f"{key} must consume an artifact from the author it reviews.")
+            author_outputs = [name for name, artifact in outputs.items() if artifact["producer"] == author]
+            if not any(item in author_outputs for item in inputs):
+                if len(author_outputs) != 1:
+                    raise ValueError(f"{key} must consume an artifact from {author}. Available artifacts: "
+                                     + ", ".join(author_outputs))
+                step["inputs"] = [*inputs, author_outputs[0]]
             step["reviews"] = author
         deliverables = []
         for output in sequence(raw.get("outputs"), f"{key}.outputs"):
@@ -271,7 +296,17 @@ def validate_technical(value, project=None, existing=(), criteria=()):
                 path = validate_write_path(output["path"])
                 if role == "verification" or not within(path, scope_paths(role, project), project):
                     raise ValueError(f"{role} cannot deliver {path} within its project write scope.")
+                if "pathKind" in output:
+                    kind = output["pathKind"]
+                    if kind not in ("file", "directory"):
+                        raise ValueError(f"{name}.pathKind must be file or directory.")
+                    if kind == "directory" and not any(directory_scope(root, project) and
+                            (path == root or path.startswith(root + "/")) for root in scope_paths(role, project)):
+                        raise ValueError(f"{name} needs directory write access for {path}.")
+                    item["pathKind"] = kind
                 item["path"] = path
+            elif "pathKind" in output:
+                raise ValueError(f"{name}.pathKind requires a path.")
             outputs[name] = item
             deliverables.append(item)
         if not deliverables:
