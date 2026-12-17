@@ -930,7 +930,7 @@ class Agent:
                       "are clear. Ask about material open decisions. When the brief is mature and the operator "
                       "wants a plan, call plan_team with a concise confirmed product brief. "
                       "The domain and technical experts own the tickets and assignments. "
-                      "Use resume_team_plan for a pending plan. If delegation pauses, explain where and point to /resume-plan. "
+                      "Use resume_team_plan for a pending plan. plan_team also resumes the stored brief while planning is pending. If delegation pauses, explain where and point to /resume-plan. "
                       "Report actual saved ticket IDs. Never claim CLI approval or execution happened in chat.")
         elif role in TEAM_ROLES and (role not in PROMPTS["implementation"] or isinstance(context, dict) and "assignment" in context):
             prompt = role_prompt(role)
@@ -2669,14 +2669,13 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
 
 
 def team_plan(agent, workspace, base, project, drafts, brief, execution_status=None, *, checkpoint=None, save=lambda: None):
-    brief = required_text(brief, "Product brief", 10000)
+    checkpoint = checkpoint if checkpoint is not None else {}
+    brief = required_text(checkpoint.get("brief") or brief, "Product brief", 10000)
     paths = workspace.git("ls-files").splitlines()
     knowledge = [path for path in paths if path.startswith(".axiomant/knowledge/")]
     domain_paths = [path for path in knowledge if path.startswith(".axiomant/knowledge/domain/")]
     architecture_paths = [path for path in knowledge if path.startswith(".axiomant/knowledge/architecture/")]
-    checkpoint = checkpoint if checkpoint is not None else {}
-    if checkpoint.get("brief") != brief:
-        checkpoint.clear()
+    if not checkpoint.get("brief"):
         checkpoint.update(brief=brief, base=base)
         save()
     if checkpoint.get("base") != base:
@@ -2781,6 +2780,18 @@ def team_plan(agent, workspace, base, project, drafts, brief, execution_status=N
             ticket["team"] = validate_technical(value, project, available, criteria)
             return "Technical concept and assignments validated"
 
+        rejected = checkpoint.get("rejection", {})
+        if rejected.get("role") == "technical-expert" and rejected.get("assignment") == key:
+            try:
+                submit_technical(rejected["proposal"])
+            except ValueError:
+                pass
+            else:
+                checkpoint.pop("rejection", None)
+                save()
+                agent.terminal.status("Planning", f"Recovered the saved technical concept for {key}.")
+                continue
+
         consult("technical-expert", {
             "assignment": key,
             "domainAssignment": {field: ticket[field] for field in ("title", "specification", "acceptance", "userOutcome")},
@@ -2863,6 +2874,11 @@ def team_implementation(agent, workspace, initial, project, ticket, *, resume=No
                 observed = observed and measure(result["log"]) > 0
             else:
                 observed = result["exitCode"] == 0
+                if observed and step.get("inferredCoverage"):
+                    measure = browser_evidence if acceptance_runner(step["command"]) == "playwright" else acceptance_evidence
+                    observed = measure(result["log"]) > 0
+                    if not observed:
+                        submission["summary"] = "The check exited 0 without evidence that tests ran.\n" + submission["summary"]
             agent.event("verification", "build.completed",
                         {"ticket": ticket["id"], "stage": key, **result, "passed": observed,
                          "expected": step.get("expected", "green"),

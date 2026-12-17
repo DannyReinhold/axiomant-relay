@@ -159,6 +159,26 @@ def concept_schema(criteria=None):
                ("architecture", "knowledge", "steps"))
 
 
+def inferred_test_coverage(steps, missing):
+    """Route a test author's criteria to the unique green check consuming its suite."""
+    candidates = {}
+    gates = [step for step in steps if step["role"] == "verification"
+             and step["expected"] == "green" and not step["covers"]
+             and acceptance_runner(step["command"])]
+    for author in steps:
+        if author["role"] != "test-engineer" or not author["covers"]:
+            continue
+        files = [artifact for artifact in author["outputs"] if "path" in artifact]
+        if not files:
+            continue
+        for gate in gates:
+            if all(artifact["id"] in gate["inputs"] and artifact["path"] in gate["requiresFiles"]
+                   for artifact in files):
+                for criterion in missing.intersection(author["covers"]):
+                    candidates.setdefault(criterion, set()).add(gate["id"])
+    return {criterion: next(iter(targets)) for criterion, targets in candidates.items() if len(targets) == 1}
+
+
 def validate_technical(value, project=None, existing=(), criteria=()):
     if not isinstance(value, dict):
         raise ValueError("Submit a technical concept object.")
@@ -257,8 +277,18 @@ def validate_technical(value, project=None, existing=(), criteria=()):
     if not steps:
         raise ValueError("Plan at least one execution step.")
     missing = set(criteria) - covered
+    inferred = inferred_test_coverage(steps, missing)
+    for step in steps:
+        extra = sorted(criterion for criterion, target in inferred.items() if target == step["id"])
+        if extra:
+            step["covers"].extend(extra)
+            step["inferredCoverage"] = extra
+    missing -= inferred.keys()
     if missing:
-        raise ValueError("Assign acceptance evidence to a verification or review step for " + ", ".join(sorted(missing)))
+        evidence_steps = [step["id"] for step in steps if step["role"] in CORE_REVIEWERS | {"verification"}]
+        raise ValueError("Missing acceptance evidence for " + ", ".join(sorted(missing)) +
+                         ". Put these IDs in covers on the specific verification or review step that proves them. "
+                         "Available evidence steps: " + (", ".join(evidence_steps) or "none"))
     return {"architecture": architecture, "image": image, "environment": environment, "steps": steps,
             "knowledge": required_text(value.get("knowledge"), "architecture knowledge")}
 

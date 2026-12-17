@@ -181,3 +181,42 @@ class TeamWorkflowTest(unittest.TestCase):
             self.assertEqual(completed["teamPlanningCheckpoint"], {})
         self.assertEqual(experts, [("domain-expert", None), ("technical-expert", "T1"),
                                    *[("technical-expert", "T2")] * 4])
+
+    def test_infers_only_unique_green_consuming_test_gate(self):
+        concept = json.loads(json.dumps(CONCEPT))
+        test, gate, review = (concept["steps"][n] for n in (1, 4, 5))
+        test["covers"] = ["AC1"]
+        review.pop("covers")
+        result = validate_technical(concept, criteria={"AC1"})
+        self.assertEqual(result["steps"][4]["inferredCoverage"], ["AC1"])
+        for alternative in ("red", "no suite input", "ambiguous"):
+            broken = json.loads(json.dumps(concept))
+            gate = broken["steps"][4]
+            if alternative == "red":
+                gate["expected"] = "red"
+            elif alternative == "no suite input":
+                gate["inputs"].remove("suite")
+                gate["requiresFiles"].remove("tests/board.test.cjs")
+            else:
+                broken["steps"].insert(5, {**gate, "id": "second-check",
+                                            "outputs": [output("second-result", "Separate evidence")]})
+            with self.subTest(alternative=alternative), self.assertRaisesRegex(ValueError, "Missing acceptance evidence"):
+                validate_technical(broken, criteria={"AC1"})
+
+    def test_reworded_brief_keeps_saved_planning_and_recovers_rejected_proposal(self):
+        concept = json.loads(json.dumps(CONCEPT))
+        concept["steps"][1]["covers"] = ["AC1"]
+        concept["steps"][5].pop("covers")
+        ticket = {"id": "T1", "title": "Board", "dependsOn": [], "acceptance": [{"id": "AC1"}]}
+        checkpoint = {"brief": "Original confirmed brief", "base": "same",
+                      "tickets": {"T1": ticket},
+                      "rejection": {"role": "technical-expert", "assignment": "T1", "proposal": concept}}
+        from unittest.mock import Mock
+        workspace, agent = Mock(), Mock()
+        workspace.git.return_value = ""
+        drafts = {}
+        harness.team_plan(agent, workspace, "same", None, drafts, "Reworded by the Planner",
+                          checkpoint=checkpoint)
+        agent.run.assert_not_called()
+        self.assertEqual(drafts["T1"]["team"]["steps"][4]["covers"], ["AC1"])
+        self.assertEqual(checkpoint, {})
