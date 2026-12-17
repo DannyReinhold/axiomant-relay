@@ -2813,7 +2813,9 @@ def team_plan(agent, workspace, base, project, drafts, brief, execution_status=N
             if not issues:
                 consult("domain-reviewer", {
                     "productBrief": brief, "domainTickets": domain_context,
-                    "submission": "Return an empty issues list to approve. Report only material criterion defects.",
+                    "submission": "Follow each criterion across its prerequisite tickets and check that the required "
+                                  "behavior and data have defined producers. Name every affected ticket in the finding. "
+                                  "Return an empty issues list to approve. Report only material defects.",
                 }, {}, "submit_domain_review", submit_review,
                     list_schema("issues", {"ticket": "Ticket ID", "criterion": "Acceptance ID",
                                            "finding": "Factual defect and expected correction"}))
@@ -2827,40 +2829,97 @@ def team_plan(agent, workspace, base, project, drafts, brief, execution_status=N
                 break
 
             def submit_corrections(value):
-                corrections = value.get("corrections")
-                targets = {(item["ticket"], item["criterion"]) for item in issues}
-                replacements = {}
-                for item in team_sequence(corrections, "corrections", 20):
+                updated = {key: ticket.copy() for key, ticket in proposals.items()}
+                changed_criteria = set()
+                for item in team_sequence(value.get("corrections", []), "corrections", 40):
                     if not isinstance(item, dict):
                         raise ValueError("Each correction must identify a criterion.")
                     key = team_identifier(item.get("ticket"), "ticket")
                     criterion = team_identifier(item.get("criterion"), "criterion")
                     target = (key, criterion)
-                    if target not in targets or target in replacements:
-                        raise ValueError("Supply exactly one correction for each requested ticket and criterion.")
-                    replacements[target] = {"id": criterion, **{
+                    if key not in updated or target in changed_criteria or not any(
+                            ac["id"] == criterion for ac in updated[key]["acceptance"]):
+                        raise ValueError("Correct each existing criterion at most once in the pending plan.")
+                    changed_criteria.add(target)
+                    replacement = {"id": criterion, **{
                         field: required_text(item.get(field), field, 1000) for field in ("given", "when", "then")}}
-                if set(replacements) != targets:
-                    raise ValueError("Some requested criteria lack corrections.")
-                affected = {key for key, _ in replacements}
-                for key, ticket in proposals.items():
-                    ticket["acceptance"] = [replacements.get((key, ac["id"]), ac) for ac in ticket["acceptance"]]
+                    updated[key]["acceptance"] = [replacement if ac["id"] == criterion else ac
+                                                  for ac in updated[key]["acceptance"]]
+
+                edited_tickets = set()
+                text_fields = {"title": 200, "specification": 5000, "domainKnowledge": 5000}
+                for edit in team_sequence(value.get("ticketUpdates", []), "ticketUpdates", 24):
+                    if not isinstance(edit, dict) or set(edit) - {"ticket", *text_fields, "dependsOn", "newAcceptance"}:
+                        raise ValueError("Use ticketUpdates for specifications, domain knowledge, titles and dependencies.")
+                    key = team_identifier(edit.get("ticket"), "ticket")
+                    if key not in updated or key in edited_tickets:
+                        raise ValueError("Update each ticket at most once and only within this pending plan.")
+                    edited_tickets.add(key)
+                    for field, limit in text_fields.items():
+                        if field in edit:
+                            updated[key][field] = required_text(edit[field], field, limit)
+                    if "dependsOn" in edit:
+                        dependencies = team_sequence(edit["dependsOn"], "dependsOn")
+                        if any(not isinstance(dep, str) or dep not in {*drafts, *updated} for dep in dependencies):
+                            raise ValueError("Dependencies must reference tickets in the project plan.")
+                        updated[key]["dependsOn"] = list(dict.fromkeys(dependencies))
+                    if "newAcceptance" in edit:
+                        criteria = list(updated[key]["acceptance"])
+                        next_id = max(int(ac["id"][2:]) for ac in criteria) + 1
+                        for case in team_sequence(edit["newAcceptance"], "newAcceptance", 20):
+                            if not isinstance(case, dict):
+                                raise ValueError("New acceptance criteria must contain given, when and then.")
+                            criteria.append({"id": f"AC{next_id}", **{
+                                field: required_text(case.get(field), field, 1000)
+                                for field in ("given", "when", "then")}})
+                            next_id += 1
+                        updated[key]["acceptance"] = team_sequence(criteria, "acceptance", 20)
+
+                affected = {key for key, ticket in updated.items() if ticket != proposals[key]}
+                if not affected:
+                    raise ValueError("Submit a material correction. No ticket changed.")
+                # Validate and order the entire patch before mutating the checkpoint.
+                ordered = {}
+                for key in updated:
+                    for part in dependency_order(key, {**drafts, **updated}, set()):
+                        if part in updated:
+                            ordered[part] = updated[part]
+                for key, ticket in ordered.items():
                     if any(dep in affected for dep in ticket["dependsOn"]):
                         affected.add(key)
                     if key in affected:
                         ticket.pop("team", None)
+                proposals.clear()
+                proposals.update(ordered)
                 checkpoint.pop("domainFindings")
-                # A technical rejection recorded before a domain repair may reference obsolete criteria.
                 if (checkpoint.get("rejection") or {}).get("assignment") in affected:
                     checkpoint.pop("rejection")
-                return "Domain criteria corrected"
+                return "Domain corrections recorded. The amended concept requires another review."
 
+            correction_schema = list_schema("corrections", {
+                "ticket": "Ticket ID", "criterion": "Acceptance ID", "given": "Corrected initial state",
+                "when": "Corrected action", "then": "Correct outcome",
+            })
+            correction_schema["required"] = []
+            edits = list_schema("ticketUpdates", {
+                "ticket": "Ticket ID in this pending concept", "title": "Revised title",
+                "specification": "Revised specification including prerequisite behavior",
+                "domainKnowledge": "Revised domain notes",
+            })["properties"]["ticketUpdates"]
+            edits["items"]["required"] = ["ticket"]
+            edits["items"]["properties"]["dependsOn"] = {"type": "array", "items": {"type": "string"}}
+            edits["items"]["properties"]["newAcceptance"] = concept_schema()["properties"]["tickets"]["items"][
+                "properties"]["acceptance"]
+            correction_schema["properties"]["ticketUpdates"] = edits
             consult("domain-expert", {"productBrief": brief, "domainTickets": domain_context,
-                                     "findings": issues, "submission": "Correct the named criteria only."},
-                    {}, "submit_domain_corrections", submit_corrections,
-                    list_schema("corrections", {"ticket": "Ticket ID", "criterion": "Acceptance ID",
-                                               "given": "Corrected initial state", "when": "Corrected action",
-                                               "then": "Correct outcome"}))
+                                     "findings": issues,
+                                     "submission": "Fix the cause across the affected tickets in one submission. "
+                                                   "Use ticketUpdates to change upstream specifications or dependencies. "
+                                                   "Use corrections to change existing acceptance criteria, including upstream ones. "
+                                                   "Use newAcceptance to cover newly specified behavior within the confirmed scope. "
+                                                   "Keep the confirmed product brief and user outcomes fixed. "
+                                                   "An unchanged but valid downstream criterion may stand after fixing its provider."},
+                    {}, "submit_domain_corrections", submit_corrections, correction_schema)
             if checkpoint.get("domainFindings"):
                 raise ModelError("The domain expert supplied no corrections. Findings are saved.")
             domain_context = {key: {field: value for field, value in ticket.items() if field != "team"}

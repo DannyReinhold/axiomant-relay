@@ -252,7 +252,7 @@ class TeamWorkflowTest(unittest.TestCase):
                 self.assertEqual(role, "technical-expert")
                 self.assertEqual(context["domainAssignment"]["acceptance"][0]["then"], "Black is to move")
                 self.assertEqual(context["coverageExample"]["covers"], ["AC1"])
-                self.assertNotIn("team", ticket)
+                self.assertNotIn("team", checkpoint["tickets"]["T1"])
                 tools["submit_technical_concept"][1](**CONCEPT)
 
         agent.run.side_effect = run
@@ -262,3 +262,50 @@ class TeamWorkflowTest(unittest.TestCase):
         self.assertEqual(roles, ["domain-reviewer", "domain-expert", "domain-reviewer", "technical-expert"])
         self.assertTrue(any(snapshot.get("domainFindings") for snapshot in snapshots))
         self.assertEqual(drafts["T1"]["acceptance"][0]["then"], "Black is to move")
+
+    def test_domain_review_repairs_upstream_contract_and_checks_it_again(self):
+        from unittest.mock import Mock
+        original = {"id": "T1", "title": "Game API", "specification": "Create a game.",
+                    "userOutcome": "Start a game", "domainKnowledge": "White opens.", "dependsOn": [],
+                    "acceptance": [{"id": "AC1", "given": "Empty state", "when": "Created", "then": "Game exists"}],
+                    "team": {"old": True}}
+        downstream = {"id": "T2", "title": "Play as Black", "specification": "Support playing as Black.",
+                      "userOutcome": "Play as Black", "domainKnowledge": "AI opens as White.", "dependsOn": ["T1"],
+                      "acceptance": [{"id": "AC1", "given": "Human is Black", "when": "Created",
+                                      "then": "The AI has played White's first move"}], "team": {"old": True}}
+        checkpoint = {"brief": "Play as either color", "base": "same",
+                      "tickets": {"T1": original, "T2": downstream}}
+        workspace, agent = Mock(), Mock()
+        workspace.git.return_value = ""
+        roles = []
+
+        def run(role, context, tools, **kwargs):
+            roles.append(role)
+            if role == "domain-reviewer":
+                provider = context["domainTickets"]["T1"]
+                issues = [] if "AI opens" in provider["specification"] else [
+                    {"ticket": "T2", "criterion": "AC1", "finding": "T1 has no engine-opening contract."}]
+                tools["submit_domain_review"][1](issues=issues)
+            elif role == "domain-expert":
+                submit = tools["submit_domain_corrections"][1]
+                with self.assertRaisesRegex(ValueError, "cycle"):
+                    submit(ticketUpdates=[{"ticket": "T1", "dependsOn": ["T2"]}])
+                self.assertEqual(checkpoint["tickets"]["T1"]["dependsOn"], [])
+                submit(ticketUpdates=[{"ticket": "T1", "specification": "Create a game. AI opens if human is Black.",
+                                       "newAcceptance": [{"given": "Human is Black", "when": "Created",
+                                                          "then": "Creation includes the AI opening move"}]}])
+            else:
+                self.assertTrue(checkpoint["domainReviewed"])
+                self.assertNotIn("team", checkpoint["tickets"][context["assignment"]])
+                concept = json.loads(json.dumps(CONCEPT))
+                if context["assignment"] == "T1":
+                    concept["steps"][-1]["covers"].append("AC2")
+                tools["submit_technical_concept"][1](**concept)
+
+        agent.run.side_effect = run
+        drafts = {}
+        harness.team_plan(agent, workspace, "same", None, drafts, "Play as either color", checkpoint=checkpoint)
+        self.assertEqual(roles, ["domain-reviewer", "domain-expert", "domain-reviewer",
+                                 "technical-expert", "technical-expert"])
+        self.assertEqual(drafts["T1"]["acceptance"][-1]["id"], "AC2")
+        self.assertEqual(drafts["T2"]["acceptance"], downstream["acceptance"])
