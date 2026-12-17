@@ -68,10 +68,10 @@ class TeamWorkflowTest(unittest.TestCase):
                 self.assertNotIn("draft_ticket", tools)
                 tools["plan_team"][1]("Build a board with starting pieces.")
             elif role == "domain-expert":
-                tools["submit_domain_concept"][1](json.dumps(DOMAIN))
+                tools["submit_domain_concept"][1](**DOMAIN)
             elif role == "technical-expert":
                 self.assertNotIn("conversation", context)
-                tools["submit_technical_concept"][1](json.dumps(CONCEPT))
+                tools["submit_technical_concept"][1](**CONCEPT)
             else:
                 self.assertNotIn("ticket", context)
                 self.assertNotIn("conversation", context)
@@ -121,3 +121,63 @@ class TeamWorkflowTest(unittest.TestCase):
             self.assertIn("All tests passed", (repo / ".axiomant/knowledge/domain/T1.md").read_text())
         self.assertEqual(calls, ["planner", "domain-expert", "technical-expert", "devops", "test-engineer",
                                  "test-reviewer", "coder", "coder", "coder", "reviewer"])
+
+    def test_repeated_trace_error_restarts_focused_and_checkpoint_survives_restart(self):
+        domain = json.loads(json.dumps(DOMAIN))
+        domain["tickets"].append({**domain["tickets"][0], "id": "T2", "dependsOn": ["T1"]})
+        invalid = json.loads(json.dumps(CONCEPT))
+        invalid["steps"][0]["id"] = "s1"
+        invalid["steps"][0]["criteria"] = ["package.json exists and parses", "node --version exits 0"]
+        experts = []
+        failed_calls = 0
+
+        def reply(name, **arguments):
+            return {"tool_calls": [{"id": name, "function": {"name": name, "arguments": json.dumps(arguments)}}]}
+
+        def request(agent, role, turn, body):
+            nonlocal failed_calls
+            context = json.loads(body["messages"][1]["content"])
+            if role == "planner":
+                if turn == 1:
+                    return reply("plan_team", brief="Build a board with starting pieces.")
+                return {"content": "Planning paused. Use /resume-plan."}
+            experts.append((role, context.get("assignment")))
+            if role == "domain-expert":
+                return reply("submit_domain_concept", **domain)
+            tool = next(x["function"] for x in body["tools"] if x["function"]["name"] == "submit_technical_concept")
+            step_fields = tool["parameters"]["properties"]["steps"]["items"]["properties"]
+            self.assertNotIn("criteria", step_fields)
+            self.assertEqual(step_fields["covers"]["items"]["enum"], ["AC1"])
+            if context["assignment"] == "T1":
+                return reply("submit_technical_concept", **CONCEPT)
+            failed_calls += 1
+            if failed_calls <= 2:
+                return reply("submit_technical_concept", **invalid)
+            self.assertIn("s1.criteria", context["repair"]["error"])
+            self.assertEqual(context["repair"]["proposal"], invalid)
+            if failed_calls == 3:
+                self.assertIn("Correct the rejected field", context["repair"]["instruction"])
+                raise harness.ModelError("Fixture restart")
+            return reply("submit_technical_concept", **CONCEPT)
+
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory).resolve()
+            harness.current_repository(repo)
+            args = ["harness.py", "--repository", str(repo), "--model", "fixture", "--plain"]
+            state_file = repo / ".git/axiomant-harness/state.json"
+            with patch("sys.argv", args), patch.object(harness.Agent, "request", autospec=True, side_effect=request), \
+                    patch("builtins.input", side_effect=["Plan the board", "/quit", "/resume-plan", "/quit"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                harness.main()
+                paused = json.loads(state_file.read_text())
+                self.assertEqual(paused["drafts"], {})
+                checkpoint = paused["teamPlanningCheckpoint"]
+                self.assertEqual(checkpoint["brief"], "Build a board with starting pieces.")
+                self.assertIn("team", checkpoint["tickets"]["T1"])
+                self.assertNotIn("team", checkpoint["tickets"]["T2"])
+                harness.main()
+            completed = json.loads(state_file.read_text())
+            self.assertEqual(list(completed["drafts"]), ["T1", "T2"])
+            self.assertEqual(completed["teamPlanningCheckpoint"], {})
+        self.assertEqual(experts, [("domain-expert", None), ("technical-expert", "T1"),
+                                   *[("technical-expert", "T2")] * 4])

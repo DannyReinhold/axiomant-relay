@@ -121,6 +121,44 @@ def within(path, roots, project=None):
     return any(path == root or (directory_scope(root, project) and path.startswith(root + "/")) for root in roots)
 
 
+def concept_schema(criteria=None):
+    """Expose the actual payload as tool parameters, including its local ID enum."""
+    def string(description=""):
+        return {"type": "string", "description": description}
+
+    def array(items):
+        return {"type": "array", "items": items}
+
+    def obj(properties, required=()):
+        return {"type": "object", "properties": properties, "required": list(required), "additionalProperties": False}
+
+    if criteria is None:
+        acceptance = obj({key: string() for key in ("given", "when", "then")}, ("given", "when", "then"))
+        ticket = obj({"id": string(), "title": string(), "specification": string(), "userOutcome": string(),
+                      "acceptance": array(acceptance), "dependsOn": array(string()),
+                      "knowledge": string("Domain knowledge as one Markdown string.")},
+                     ("id", "title", "specification", "userOutcome", "acceptance", "knowledge"))
+        return obj({"tickets": array(ticket)}, ("tickets",))
+
+    artifact = obj({"id": string(), "contract": string(), "path": string()}, ("id", "contract"))
+    step = obj({
+        "id": string(), "role": {**string(), "enum": sorted(set(ROLES) - PLANNING_ROLES | {"verification"})},
+        "task": string(), "done": string("Free-text completion conditions."),
+        "inputs": array(string("An artifact ID from an earlier step.")), "outputs": array(artifact),
+        "covers": array({**string("An existing acceptance criterion ID."), "enum": sorted(criteria)}),
+        "reviews": string("The earlier author step ID."),
+        "command": array(string("One argv token.")),
+        "requiresFiles": array(string()), "expected": {**string(), "enum": ["red", "green"]},
+        "onFailure": string("The earlier author step that can repair this check."),
+    }, ("id", "role", "task", "done", "outputs"))
+    environment = obj({"tools": array(string()), "npmManifest": {**string(), "enum": ["package.json"]}})
+    return obj({"architecture": string("Architecture concept as one Markdown string."),
+                "knowledge": string("Architecture knowledge as one Markdown string."),
+                "image": string("Docker image. Omit for a plan without verification."),
+                "environment": environment, "steps": array(step)},
+               ("architecture", "knowledge", "steps"))
+
+
 def validate_technical(value, project=None, existing=(), criteria=()):
     if not isinstance(value, dict):
         raise ValueError("Submit a technical concept object.")
@@ -147,16 +185,18 @@ def validate_technical(value, project=None, existing=(), criteria=()):
             raise ValueError(f"{key} may only consume artifacts produced by earlier steps.")
         step = {"id": key, "role": role, "task": required_text(raw.get("task"), f"{key}.task"),
                 "done": required_text(raw.get("done"), f"{key}.done"), "inputs": inputs}
-        references = sequence(raw.get("criteria", []), f"{key}.criteria")
-        if any(not isinstance(criterion, str) or criterion not in criteria for criterion in references):
-            raise ValueError(f"{key} names an unknown acceptance criterion.")
-        step["criteria"] = references
+        if "criteria" in raw:
+            raise ValueError(f"{key}.criteria is unsupported (received {repr(raw['criteria'])[:180]}). "
+                             "Use done for free text and covers for these IDs: "
+                             + ", ".join(sorted(criteria)))
+        covers = sequence(raw.get("covers", []), f"{key}.covers")
+        for criterion in covers:
+            if not isinstance(criterion, str) or criterion not in criteria:
+                raise ValueError(f"{key}.covers contains {criterion!r}. Allowed acceptance IDs: "
+                                 + ", ".join(sorted(criteria)))
+        step["covers"] = covers
         if role == "verification" or role in CORE_REVIEWERS:
-            covers = sequence(raw.get("covers", []), f"{key}.covers")
-            if any(not isinstance(criterion, str) or criterion not in criteria for criterion in covers):
-                raise ValueError(f"{key} names an unknown acceptance criterion.")
             covered.update(covers)
-            step["covers"] = covers
         if role != "verification" and ROLES[role].scope:
             for path in scope_paths(role, project):
                 previous_scope = owners.setdefault(path.casefold(), ROLES[role].scope)

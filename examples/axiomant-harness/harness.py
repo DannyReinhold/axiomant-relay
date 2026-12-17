@@ -24,7 +24,7 @@ from model_stream import ModelError, ModelOutputLimit, Progress, RepeatedModelOu
 from context_budget import ContextBudget, compact_history, dump, redact_images
 from execution_plan import browser_command, criterion_checks, playwright_config, validate_bootstrap_criteria, IMAGE_REFERENCE, confirm_execution, execution_project, validate_write_path, validated_execution_plan, validate_environment
 from team_workflow import (ROLES as TEAM_ROLES, PLANNING_ROLES as TEAM_PLANNING_ROLES, role_prompt,
-                           required_text, sequence as team_sequence, identifier as team_identifier,
+                           required_text, concept_schema, sequence as team_sequence, identifier as team_identifier,
                            validate_technical, scope_paths as team_scope_paths, directory_scope as team_directory_scope,
                            within as team_within, proposal_for_team, knowledge_paths as team_knowledge_paths)
 from terminal import Terminal, clean
@@ -61,6 +61,7 @@ CHAT_HELP = [
         ("/tickets", "List titles, owners and dependencies"),
         ("/show ID", "View the complete ticket"),
         ("/drafts", "View all drafts as JSON"),
+        ("/resume-plan", "Resume the saved team planning stage"),
         ("/allow-path ID PATH", "Approve one additional implementation file for a ticket"),
         ("/approve ID", "Approve and run a ticket with its open dependencies"),
         ("/restart ID", "Start an unfinished ticket again from the current base after confirmation"),
@@ -173,6 +174,10 @@ class VerificationEnvironmentError(RuntimeError):
 
 class PlannerEscalation(ValueError):
     """The workflow needs a revised ticket before it can continue."""
+
+
+class RepeatedConceptRejection(ModelError):
+    """A fresh, focused planning attempt should repair the last proposal."""
 
 
 class WriterProgressEscalation(ModelError):
@@ -925,6 +930,7 @@ class Agent:
                       "are clear. Ask about material open decisions. When the brief is mature and the operator "
                       "wants a plan, call plan_team with a concise confirmed product brief. "
                       "The domain and technical experts own the tickets and assignments. "
+                      "Use resume_team_plan for a pending plan. If delegation pauses, explain where and point to /resume-plan. "
                       "Report actual saved ticket IDs. Never claim CLI approval or execution happened in chat.")
         elif role in TEAM_ROLES and (role not in PROMPTS["implementation"] or isinstance(context, dict) and "assignment" in context):
             prompt = role_prompt(role)
@@ -957,6 +963,8 @@ class Agent:
         compact_recovery = False
         used_compact_recovery = False
         recovery_rejections = 0
+        last_concept_error = None
+        repeated_concept_errors = 0
         edit_failures = 0
         while True:
             if turn == budget_end:
@@ -1138,6 +1146,12 @@ class Agent:
                 self.event(role, "tool.result", {"name": name, "toolCallId": tool_id, "result": output,
                                                  "elapsedSeconds": duration, "failed": failed})
                 self.terminal.tool_finished(label, display_name, output, duration, failed)
+                if failed and name in ("submit_domain_concept", "submit_technical_concept"):
+                    error_message = output["error"]
+                    repeated_concept_errors = repeated_concept_errors + 1 if error_message == last_concept_error else 1
+                    last_concept_error = error_message
+                    if repeated_concept_errors >= 2:
+                        raise RepeatedConceptRejection(error_message)
                 if role == "planner-recovery" and failed and name in (stop_after or ()):
                     recovery_rejections += 1
                     if recovery_rejections >= 3:
@@ -1255,7 +1269,7 @@ def choice_response(choice, text):
     return {**choice, "answer": text}
 
 
-def plan(agent, workspace, base, project, history, drafts, memory=None, *, escalations=None, execution_status=None, ask_operator=None, clipboard_image=None, team=False):
+def plan(agent, workspace, base, project, history, drafts, memory=None, *, escalations=None, execution_status=None, ask_operator=None, clipboard_image=None, team=False, team_checkpoint=None, save_plan=lambda: None):
     tools = {}
     unavailable = set()
     for name, worker in CONSULTATIONS.items():
@@ -1296,11 +1310,22 @@ def plan(agent, workspace, base, project, history, drafts, memory=None, *, escal
     tools["draft_ticket"] = (tool("draft_ticket", "Save a ticket draft for operator approval", "ticket_json"), draft)
     if team:
         tools.pop("draft_ticket")
+        def delegate(brief):
+            try:
+                return team_plan(agent, workspace, base, project, drafts, brief, execution_status,
+                                 checkpoint=team_checkpoint, save=save_plan)
+            except ModelError as error:
+                return {"paused": True, "reason": str(error), "resumeCommand": "/resume-plan"}
+
         tools["plan_team"] = (
-            tool("plan_team", "Delegate the confirmed product brief to the domain and technical experts. "
-                 "Save validated team tickets together.", "brief"),
-            lambda brief: team_plan(agent, workspace, base, project, drafts, brief, execution_status),
+            tool("plan_team", "Delegate the confirmed product brief to the domain and technical experts.", "brief"),
+            delegate,
         )
+        if team_checkpoint and team_checkpoint.get("brief"):
+            tools["resume_team_plan"] = (
+                tool("resume_team_plan", "Resume the saved planning work using its confirmed brief."),
+                lambda: delegate(team_checkpoint["brief"]),
+            )
     tools["read_draft"] = (
         tool("read_draft", "Read the full text of an existing draft by ID", "ticket_id"),
         lambda ticket_id: drafts[ticket_id],
@@ -2643,17 +2668,55 @@ def implementation(agent, workspace, initial, project, ticket, *, resume=None, s
 
 
 
-def team_plan(agent, workspace, base, project, drafts, brief, execution_status=None):
-    """Stage expert outputs together so an incomplete concept never replaces drafts."""
+def team_plan(agent, workspace, base, project, drafts, brief, execution_status=None, *, checkpoint=None, save=lambda: None):
     brief = required_text(brief, "Product brief", 10000)
     paths = workspace.git("ls-files").splitlines()
     knowledge = [path for path in paths if path.startswith(".axiomant/knowledge/")]
     domain_paths = [path for path in knowledge if path.startswith(".axiomant/knowledge/domain/")]
     architecture_paths = [path for path in knowledge if path.startswith(".axiomant/knowledge/architecture/")]
-    proposals = {}
+    checkpoint = checkpoint if checkpoint is not None else {}
+    if checkpoint.get("brief") != brief:
+        checkpoint.clear()
+        checkpoint.update(brief=brief, base=base)
+        save()
+    if checkpoint.get("base") != base:
+        checkpoint.update(base=base)
+        for ticket in checkpoint.get("tickets", {}).values():
+            ticket.pop("team", None)
+        save()
+    proposals = checkpoint.get("tickets", {})
 
-    def submit_domain(concept_json):
-        value = json.loads(concept_json)
+    def consult(role, context, tools, name, submit, schema):
+        last_rejected = checkpoint.get("rejection")
+        if last_rejected and last_rejected["role"] == role and last_rejected.get("assignment") == context.get("assignment"):
+            context = {**context, "repair": last_rejected}
+
+        def validate(**value):
+            try:
+                result = submit(value)
+            except ValueError as error:
+                checkpoint["rejection"] = {"role": role, "assignment": context.get("assignment"),
+                                           "error": str(error), "proposal": value}
+                save()
+                raise
+            checkpoint.pop("rejection", None)
+            save()
+            return result
+
+        definition = tool(name, "Submit the structured concept using the declared tool fields.")
+        definition["function"]["parameters"] = schema
+        tools[name] = (definition, validate)
+        try:
+            agent.run(role, context, tools, stop_after=name)
+        except ModelError:
+            rejection = checkpoint.get("rejection")
+            if not rejection or rejection["role"] != role or rejection.get("assignment") != context.get("assignment"):
+                raise
+            agent.run(role, {**context, "repair": {**rejection, "instruction":
+                      "Correct the rejected field in this proposal. Preserve the accepted brief and its acceptance IDs."}},
+                      tools, stop_after=name)
+
+    def submit_domain(value):
         if not isinstance(value, dict):
             raise ValueError("Submit a domain concept object.")
         incoming = {}
@@ -2688,25 +2751,25 @@ def team_plan(agent, workspace, base, project, drafts, brief, execution_status=N
                              "domainKnowledge": required_text(item.get("knowledge"), "domain knowledge")}
         if not incoming:
             raise ValueError("Submit at least one deliverable ticket.")
+        for key in incoming:
+            dependency_order(key, {**drafts, **incoming}, set())
         proposals.update(incoming)
+        checkpoint["tickets"] = proposals
         return "Domain concept recorded"
 
-    domain_tools = read_tools(workspace, base, changed_tests=domain_paths, test_paths=(".axiomant/knowledge/domain",))
-    domain_tools.pop("read_diff")
-    domain_tools["submit_domain_concept"] = (
-        tool("submit_domain_concept", "Submit JSON {tickets: [{id,title,specification,userOutcome,acceptance:"
-             "[{given,when,then}],dependsOn,knowledge}]}. Order prerequisites before consumers.", "concept_json"),
-        submit_domain,
-    )
-    agent.run("domain-expert", {"productBrief": brief, "knowledgeFiles": domain_paths,
-                               "existingTickets": {key: item["title"] for key, item in drafts.items()}},
-              domain_tools, stop_after="submit_domain_concept")
     if not proposals:
-        raise ValueError("The domain expert submitted no concept.")
-    for key in proposals:
-        dependency_order(key, {**drafts, **proposals}, set())
+        domain_tools = read_tools(workspace, base, changed_tests=domain_paths, test_paths=(".axiomant/knowledge/domain",))
+        domain_tools.pop("read_diff")
+        consult("domain-expert", {"productBrief": brief, "knowledgeFiles": domain_paths,
+                                 "existingTickets": {key: item["title"] for key, item in drafts.items()},
+                                 "submission": "List domain tickets in prerequisite order."},
+                domain_tools, "submit_domain_concept", submit_domain, concept_schema())
+        if not proposals:
+            raise ModelError("The domain expert submitted no concept. The brief is saved.")
     for key, ticket in proposals.items():
-        technical = {}
+        if "team" in ticket:
+            continue
+        criteria = {criterion["id"] for criterion in ticket["acceptance"]}
         predecessors = {dep: (proposals.get(dep) or drafts[dep]).get("team") for dep in ticket["dependsOn"]}
         available = set(paths)
         for concept in predecessors.values():
@@ -2714,33 +2777,27 @@ def team_plan(agent, workspace, base, project, drafts, brief, execution_status=N
                 available.update(item["path"] for stage in concept["steps"]
                                  for item in stage["outputs"] if "path" in item)
 
-        def submit_technical(concept_json):
-            technical.update(validate_technical(json.loads(concept_json), project, available,
-                                                {criterion["id"] for criterion in ticket["acceptance"]}))
+        def submit_technical(value):
+            ticket["team"] = validate_technical(value, project, available, criteria)
             return "Technical concept and assignments validated"
 
-        technical_tools = read_tools(workspace, base)
-        technical_tools["submit_technical_concept"] = (
-            tool("submit_technical_concept", "Submit JSON {architecture, knowledge, image, environment, steps: "
-                 "[{id,role,task,done,inputs:[artifact IDs],outputs:[{id,contract,path?}],reviews?,"
-                 "command?,requiresFiles?,expected?,onFailure?,criteria?,covers?}]}. Assign each acceptance ID in covers on a verification or review step. File artifacts are interfaces or delivery boundaries. "
-                 "Verification steps state all required repository files and consume their producer artifacts. "
-                 "A green command must exit 0 only after establishing its evidence. For an expected-red test "
-             "run set expected to red. Give verification an onFailure author when a writer can act on its evidence.", "concept_json"),
-            submit_technical,
-        )
-        agent.run("technical-expert", {
+        consult("technical-expert", {
+            "assignment": key,
             "domainAssignment": {field: ticket[field] for field in ("title", "specification", "acceptance", "userOutcome")},
             "knowledgeFiles": architecture_paths, "prerequisiteConcepts": predecessors,
             "roles": {role: {"responsibility": policy.mission, "writes": team_scope_paths(role, project)}
                       for role, policy in TEAM_ROLES.items() if role not in TEAM_PLANNING_ROLES},
             "verificationRole": "verification is deterministic. Use commands in the approved offline image. "
                                 "Require the files the command needs. A browser readiness check must launch Chromium.",
-        }, technical_tools, stop_after="submit_technical_concept")
-        if not technical:
-            raise ValueError(f"The technical expert submitted no concept for {key}.")
-        ticket["team"] = technical
+            "submission": "Use covers for references to the listed acceptance IDs. Put free-text completion conditions "
+                          "in done. Verification and review together must cover all acceptance criteria. "
+                          "Declare required repository files and consume the producing artifacts.",
+        }, read_tools(workspace, base), "submit_technical_concept", submit_technical, concept_schema(criteria))
+        if "team" not in ticket:
+            raise ModelError(f"No technical concept for {key}. Earlier planning is saved.")
     drafts.update(proposals)
+    checkpoint.clear()
+    save()
     return {"drafts": list(proposals), "awaitingOperatorApproval": True}
 
 
@@ -3228,6 +3285,7 @@ def run_project(args, repository, parser):
     workflow_checkpoints = state.get("workflowCheckpoints", {})
     execution_outcomes = state.get("executionOutcomes", {})
     planning_decision = state.get("planningDecision")
+    team_checkpoint = state.get("teamPlanningCheckpoint", {})
     applied_snapshot = state.get("appliedSnapshot")
 
     def pending_escalations():
@@ -3289,7 +3347,7 @@ def run_project(args, repository, parser):
                                        "failedTurn": failed_turn, "executionPlans": execution_plans,
                                        "workflowCheckpoints": workflow_checkpoints,
                                        "executionOutcomes": execution_outcomes,
-                                       "planningDecision": planning_decision,
+                                       "planningDecision": planning_decision, "teamPlanningCheckpoint": team_checkpoint,
                                        "appliedSnapshot": applied_snapshot}, indent=2, ensure_ascii=False) + "\n",
                            encoding="utf-8")
         pending.replace(state_file)
@@ -3943,7 +4001,7 @@ def run_project(args, repository, parser):
                 action, *arguments = line.split()
                 commands_with_id = {"/approve", "/show", "/restart"}
                 commands_with_argument = commands_with_id | {"/thinking", "/apply", "/project", "/allow-path", "/model", "/role", "/settings", "/permissions"}
-                commands_without_arguments = {"/help", "/tickets", "/drafts", "/status", "/retry", "/quit"}
+                commands_without_arguments = {"/help", "/tickets", "/drafts", "/status", "/retry", "/resume-plan", "/quit"}
                 if action not in commands_with_argument | commands_without_arguments:
                     agent.terminal.status("Unknown command", "Use /help to see available commands.", style="yellow")
                     continue
@@ -4009,6 +4067,18 @@ def run_project(args, repository, parser):
                     agent.terminal.sections("Chat commands", CHAT_HELP)
                 elif action == "/tickets":
                     print_tickets(drafts, approved, agent.terminal, ticket_execution_status())
+                elif action == "/resume-plan":
+                    if not team_checkpoint.get("brief"):
+                        agent.terminal.status("Planning", "No team planning checkpoint.")
+                        continue
+                    planning_decision = None
+                    save_state()
+                    try:
+                        result = team_plan(agent, workspace, base, project, drafts, team_checkpoint["brief"],
+                                           ticket_execution_status(), checkpoint=team_checkpoint, save=save_state)
+                        agent.terminal.status("Planning", "Drafts ready: " + ", ".join(result["drafts"]))
+                    except (ModelError, ValueError, KeyboardInterrupt) as error:
+                        agent.terminal.status("Planning paused", f"{error} Use /resume-plan to continue.", style="yellow")
                 elif action == "/drafts":
                     agent.terminal.json_document("Stored drafts", drafts)
                 elif action == "/status":
@@ -4198,6 +4268,7 @@ def run_project(args, repository, parser):
                 answer = plan(agent, workspace, base, project, [*history, operator], drafts, memory,
                               escalations=pending_escalations(), execution_status=ticket_execution_status(),
                               ask_operator=request_planning_choice, team=team_planning,
+                              **({"team_checkpoint": team_checkpoint, "save_plan": save_state} if team_planning else {}),
                               **({"clipboard_image": chat.image} if chat.image else {}))
             except KeyboardInterrupt:
                 failed_turn = line

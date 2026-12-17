@@ -15,6 +15,14 @@ to inspect the concepts and `/approve ID` to approve the assignments and their
 prerequisites. Existing tickets keep their original workflow. Use
 `--workflow classic` or `--workflow direct` to draft legacy tickets.
 
+The confirmed brief, domain concept and each validated technical concept are
+saved as planning progresses. Use `/resume-plan` after an interrupted planning
+turn. Completed concepts are reused on the same base. Drafts are published for
+approval when the complete planning batch is valid. Concept tools have a
+structured schema. Assignment `covers` values refer to acceptance IDs, while
+`done` describes completion in free text. Repeated validation errors trigger
+one focused repair session with the rejected proposal and specific feedback.
+
 The fixed catalog includes domain and technical planning, implementation,
 testing, test and code review, DevOps, data, integration, UX, accessibility,
 security, architecture, performance, documentation, release and product
