@@ -24,7 +24,7 @@ from model_stream import ModelError, ModelOutputLimit, Progress, RepeatedModelOu
 from context_budget import ContextBudget, compact_history, dump, redact_images
 from execution_plan import browser_command, criterion_checks, playwright_config, validate_bootstrap_criteria, IMAGE_REFERENCE, confirm_execution, execution_project, validate_write_path, validated_execution_plan, validate_environment
 from team_workflow import (ROLES as TEAM_ROLES, PLANNING_ROLES as TEAM_PLANNING_ROLES, role_prompt,
-                           required_text, concept_schema, sequence as team_sequence, identifier as team_identifier,
+                           required_text, concept_schema, MissingCoverage, CORE_REVIEWERS, sequence as team_sequence, identifier as team_identifier,
                            validate_technical, scope_paths as team_scope_paths, directory_scope as team_directory_scope,
                            within as team_within, proposal_for_team, knowledge_paths as team_knowledge_paths)
 from terminal import Terminal, clean
@@ -961,6 +961,9 @@ class Agent:
         call_limit = self.model_call_budget or (24 if role in WRITER_ROLES else 16)
         if role == "progress-reviewer":
             call_limit = min(call_limit, 3)
+        coverage_repair = isinstance(stop_after, tuple) and "submit_coverage_mapping" in stop_after
+        if coverage_repair:
+            call_limit = min(call_limit, 2)
         extra_calls = min(6, call_limit) if on_call_limit else 0
         recent_calls = []
         turn = 0
@@ -1099,6 +1102,10 @@ class Agent:
                 compact_recovery = recovering_writer = False
             messages.append({"role": "assistant", **message})
             if not message.get("tool_calls"):
+                if coverage_repair and turn < budget_end:
+                    messages.append({"role": "user", "content":
+                                     "Submit the mappings with submit_coverage_mapping or report the concrete gap."})
+                    continue
                 if (role == "test-reviewer" and stop_after and turn < budget_end) or (
                         on_call_limit and role in WRITER_ROLES and stop_after):
                     messages.append({"role": "user", "content":
@@ -2894,6 +2901,8 @@ def team_plan(agent, workspace, base, project, drafts, brief, execution_status=N
                 checkpoint.pop("domainFindings")
                 if (checkpoint.get("rejection") or {}).get("assignment") in affected:
                     checkpoint.pop("rejection")
+                if (checkpoint.get("coverageDraft") or {}).get("assignment") in affected:
+                    checkpoint.pop("coverageDraft")
                 return "Domain corrections recorded. The amended concept requires another review."
 
             correction_schema = list_schema("corrections", {
@@ -2944,13 +2953,24 @@ def team_plan(agent, workspace, base, project, drafts, brief, execution_status=N
                         elif "path" in item:
                             available.add(item["path"])
 
+        coverage = None
+
+        def validate_plan(value):
+            return validate_technical(value, project, available, criteria, existing_directories=directories)
+
         def submit_technical(value):
-            ticket["team"] = validate_technical(value, project, available, criteria,
-                                                existing_directories=directories)
+            nonlocal coverage
+            try:
+                ticket["team"] = validate_plan(value)
+            except MissingCoverage as error:
+                coverage = error
+                checkpoint["coverageDraft"] = {"assignment": key, "proposal": value}
+                return "Saved the technical draft for a focused coverage repair."
+            checkpoint.pop("coverageDraft", None)
             return "Technical concept and assignments validated"
 
-        rejected = checkpoint.get("rejection", {})
-        if rejected.get("role") == "technical-expert" and rejected.get("assignment") == key:
+        rejected = checkpoint.get("coverageDraft") or checkpoint.get("rejection", {})
+        if rejected.get("assignment") == key:
             try:
                 submit_technical(rejected["proposal"])
             except ValueError:
@@ -2958,10 +2978,86 @@ def team_plan(agent, workspace, base, project, drafts, brief, execution_status=N
             else:
                 checkpoint.pop("rejection", None)
                 save()
-                agent.terminal.status("Planning", f"Recovered the saved technical concept for {key}.")
+                if "team" in ticket:
+                    agent.terminal.status("Planning", f"Recovered the saved technical concept for {key}.")
+                    continue
+
+        def repair_coverage():
+            draft = checkpoint["coverageDraft"]["proposal"]
+            missing = set(coverage.missing)
+            evidence = {step["id"]: step for step in coverage.steps
+                        if step["role"] in CORE_REVIEWERS or
+                        (step["role"] == "verification" and step["expected"] == "green")}
+            artifacts = {item["id"]: item for step in coverage.steps for item in step["outputs"]}
+            gap = {}
+
+            def submit_mapping(assignments):
+                mappings = {}
+                assigned = set()
+                for item in team_sequence(assignments, "assignments", 20):
+                    if not isinstance(item, dict) or set(item) != {"step", "covers", "reason"}:
+                        raise ValueError("Provide step, covers and reason for each mapping.")
+                    step = team_identifier(item["step"], "evidence step")
+                    if step not in evidence or step in mappings:
+                        raise ValueError("Choose distinct evidence steps from: " + ", ".join(evidence))
+                    ids = team_sequence(item["covers"], "covers", 20)
+                    if not ids or any(not isinstance(ac, str) or ac not in missing for ac in ids):
+                        raise ValueError("Use only missing criterion IDs: " + ", ".join(sorted(missing)))
+                    mappings[step] = (ids, required_text(item["reason"], "reason", 1000))
+                    assigned.update(ids)
+                if assigned != missing:
+                    raise ValueError("Still missing: " + ", ".join(sorted(missing - assigned)))
+                patched = {**draft, "steps": [
+                    {**step, "covers": list(dict.fromkeys([*step.get("covers", []), *mappings[step["id"]][0]]))}
+                    if step["id"] in mappings else step for step in draft["steps"]]}
+                plan = validate_plan(patched)
+                for step in plan["steps"]:
+                    if step["id"] in mappings:
+                        step["coverageReason"] = mappings[step["id"]][1]
+                ticket["team"] = plan
+                checkpoint.pop("coverageDraft")
+                save()
+                return "Coverage mapping validated."
+
+            def report_gap(reason):
+                gap["reason"] = required_text(reason, "reason", 1200)
+                return "Recorded the missing evidence capability."
+
+            mapping = tool("submit_coverage_mapping", "Map missing criterion IDs to existing evidence steps.", "assignments")
+            mapping["function"]["parameters"]["properties"]["assignments"] = {"type": "array", "items": {
+                "type": "object", "required": ["step", "covers", "reason"], "additionalProperties": False,
+                "properties": {"step": {"type": "string", "enum": list(evidence)},
+                               "covers": {"type": "array", "items": {"type": "string", "enum": sorted(missing)}},
+                               "reason": {"type": "string"}}}}
+            tools = {
+                "submit_coverage_mapping": (mapping, submit_mapping),
+                "report_coverage_gap": (tool("report_coverage_gap", "Explain why an existing step cannot prove a missing criterion.",
+                                              "reason"), report_gap),
+            }
+            if evidence:
+                agent.run("technical-expert", {
+                    "assignment": key,
+                    "missingCriteria": [ac for ac in ticket["acceptance"] if ac["id"] in missing],
+                    "evidenceSteps": [{**step, "inputArtifacts": [artifacts[item] for item in step["inputs"]]}
+                                      for step in evidence.values()],
+                    "submission": "Map the missing IDs to existing steps and explain how each proves them. "
+                                  "If the necessary evidence is absent, use report_coverage_gap.",
+                }, tools, stop_after=tuple(tools))
+                if "team" in ticket:
+                    return
+                if not gap:
+                    raise ModelError(f"Coverage mapping for {key} is incomplete. The technical draft is saved.")
+            checkpoint["rejection"] = {"role": "technical-expert", "assignment": key, "proposal": draft,
+                                       "error": gap.get("reason", "No green verification or review step can provide evidence.")}
+            checkpoint.pop("coverageDraft")
+            save()
+
+        if coverage is not None:
+            repair_coverage()
+            if "team" in ticket:
                 continue
 
-        consult("technical-expert", {
+        technical_context = {
             "assignment": key,
             "domainAssignment": {field: ticket[field] for field in ("title", "specification", "acceptance", "userOutcome")},
             "knowledgeFiles": architecture_paths, "prerequisiteConcepts": predecessors,
@@ -2983,7 +3079,15 @@ def team_plan(agent, workspace, base, project, drafts, brief, execution_status=N
                           "Verification and review together must cover all acceptance criteria. "
                           "Declare required repository files and consume the producing artifacts. Use pathKind directory "
                           "for module trees. List concrete required files only when the check depends on those paths.",
-        }, read_tools(workspace, base), "submit_technical_concept", submit_technical, concept_schema(criteria))
+        }
+        for _ in range(2):
+            coverage = None
+            consult("technical-expert", technical_context, read_tools(workspace, base),
+                    "submit_technical_concept", submit_technical, concept_schema(criteria))
+            if coverage is not None:
+                repair_coverage()
+            if "team" in ticket or not checkpoint.get("rejection"):
+                break
         if "team" not in ticket:
             raise ModelError(f"No technical concept for {key}. Earlier planning is saved.")
     drafts.update(proposals)

@@ -355,3 +355,32 @@ class TeamWorkflowTest(unittest.TestCase):
         concept["steps"][3]["outputs"].append(output("second", "A different result"))
         with self.assertRaisesRegex(ValueError, "Available artifacts: board, second"):
             validate_technical(concept, criteria={"AC1"})
+
+    def test_repairs_saved_coverage_without_regenerating_technical_draft(self):
+        from unittest.mock import Mock
+        concept = json.loads(json.dumps(CONCEPT))
+        concept["steps"][-1].pop("covers")
+        domain = {"id": "T1", "title": "Moves", "dependsOn": [], "acceptance": [{"id": "AC1"}]}
+        checkpoint = {"brief": "Moves", "base": "same", "domainReviewed": True, "tickets": {"T1": domain},
+                      "rejection": {"role": "technical-expert", "assignment": "T1", "proposal": concept}}
+        workspace, agent = Mock(), Mock()
+        workspace.git.return_value = ""
+
+        def run(role, context, tools, **kwargs):
+            self.assertEqual(role, "technical-expert")
+            self.assertEqual(set(tools), {"submit_coverage_mapping", "report_coverage_gap"})
+            self.assertEqual(context["missingCriteria"], [{"id": "AC1"}])
+            submit = tools["submit_coverage_mapping"][1]
+            with self.assertRaisesRegex(ValueError, "Choose distinct evidence steps"):
+                submit(assignments=[{"step": "code", "covers": ["AC1"], "reason": "Not evidence"}])
+            self.assertNotIn("team", domain)
+            submit(assignments=[{"step": "gate", "covers": ["AC1"], "reason": "Runs the board tests."}])
+
+        agent.run.side_effect = run
+        drafts = {}
+        harness.team_plan(agent, workspace, "same", None, drafts, "Moves", checkpoint=checkpoint)
+        self.assertEqual(agent.run.call_count, 1)
+        plan = drafts["T1"]["team"]
+        self.assertEqual(plan["steps"][4]["covers"], ["AC1"])
+        self.assertEqual(plan["steps"][4]["coverageReason"], "Runs the board tests.")
+        self.assertEqual(plan["steps"][4]["command"], concept["steps"][4]["command"])

@@ -187,6 +187,16 @@ def inferred_test_coverage(steps, missing):
     return {criterion: next(iter(targets)) for criterion, targets in candidates.items() if len(targets) == 1}
 
 
+class MissingCoverage(ValueError):
+    def __init__(self, missing, steps):
+        self.missing = sorted(missing)
+        self.steps = steps
+        evidence_steps = [step["id"] for step in steps if step["role"] in CORE_REVIEWERS | {"verification"}]
+        super().__init__("Missing acceptance evidence for " + ", ".join(self.missing) +
+                         ". Put these IDs in covers on the specific verification or review step that proves them. "
+                         "Available evidence steps: " + (", ".join(evidence_steps) or "none"))
+
+
 def validate_technical(value, project=None, existing=(), criteria=(), *, existing_directories=()):
     existing_directories = tuple(existing_directories)
     if not isinstance(value, dict):
@@ -324,13 +334,11 @@ def validate_technical(value, project=None, existing=(), criteria=(), *, existin
             step["covers"].extend(extra)
             step["inferredCoverage"] = extra
     missing -= inferred.keys()
+    knowledge = required_text(value.get("knowledge"), "architecture knowledge")
     if missing:
-        evidence_steps = [step["id"] for step in steps if step["role"] in CORE_REVIEWERS | {"verification"}]
-        raise ValueError("Missing acceptance evidence for " + ", ".join(sorted(missing)) +
-                         ". Put these IDs in covers on the specific verification or review step that proves them. "
-                         "Available evidence steps: " + (", ".join(evidence_steps) or "none"))
+        raise MissingCoverage(missing, steps)
     return {"architecture": architecture, "image": image, "environment": environment, "steps": steps,
-            "knowledge": required_text(value.get("knowledge"), "architecture knowledge")}
+            "knowledge": knowledge}
 
 
 def knowledge_paths(ticket_id):
