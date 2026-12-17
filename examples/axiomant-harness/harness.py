@@ -936,6 +936,13 @@ class Agent:
             prompt = role_prompt(role)
         else:
             prompt = PROMPTS["planning"].get(role) or PROMPTS["implementation"][role]
+        if role == "planner":
+            prompt += (
+                "\nUse one decision menu per question. Ask one concrete question and provide answer options "
+                "that each resolve that same question when selected. Keep free-text replies available. "
+                "If several independent decisions are needed, ask them separately, one at a time. "
+                "Resolve implications of earlier answers before asking the next question."
+            )
         if isinstance(context, dict) and context.get("clipboardImage"):
             fields = {key: value for key, value in context.items() if key != "clipboardImage"}
             content = [{"type": "text", "text": dump(fields)},
